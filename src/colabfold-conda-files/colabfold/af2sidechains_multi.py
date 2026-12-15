@@ -25,6 +25,7 @@ Supporting functions
 """
 
 import os
+import time ##sc
 import warnings
 import logging ##sc
 from dataclasses import dataclass, field
@@ -1150,6 +1151,16 @@ class af2sidechain_pops:
 # PDB ensemble generator
 # ---------------------------------------------------------------------------
 
+def _duration(seconds: float) -> str: ##sc
+    """'42 s', '3 min 05 s' or '1 h 02 min', for the progress lines in the log.""" ##sc
+    s = int(round(seconds)) ##sc
+    if s < 60: ##sc
+        return f"{s} s" ##sc
+    if s < 3600: ##sc
+        return f"{s // 60} min {s % 60:02d} s" ##sc
+    return f"{s // 3600} h {s % 3600 // 60:02d} min" ##sc
+
+
 class create_pdb_ensemble:
     """Generate a relaxed PDB ensemble by sampling sidechain conformers.
 
@@ -1207,6 +1218,7 @@ class create_pdb_ensemble:
         self.use_ref = use_ref
         self.clash_threshold = clash_threshold
         self.relax_attempts = 0  # seeds the native relax's hydrogen placement, one seed per attempt
+        self.timings = {"build": 0.0, "clash": 0.0, "relax": 0.0, "rmsd": 0.0}  ##sc seconds over all attempts
 
     def __call__(
         self,
@@ -1255,6 +1267,9 @@ class create_pdb_ensemble:
             logger.info(f"Backbone source: template ensemble ({len(r3_bb_list)} backbones, sampled uniformly)") ##sc
         logger.info(f"Clash threshold: {self.clash_threshold}") ##sc
 
+        n_target = self.config.n_struct_ensemble ##sc
+        half = (n_target + 1) // 2 ##sc
+        t_start = time.perf_counter() ##sc
         while ensemble < self.config.n_struct_ensemble:
             if len(r3_bb_list) > 1:
                 rng = self.sampler.integers(0, len(r3_bb_list), endpoint=False)
@@ -1264,7 +1279,6 @@ class create_pdb_ensemble:
                 r3_bb = r3_bb_list[0]
                 aatype = aatype_list[0]
 
-            print(f">>> Generating ensemble structure {ensemble} ...")
             production_pool.append(
                 self.ensemble_creation_iteration(
                     sequence, aatype, r3_bb, angles, fitted_pops, jobname, ensemble, self.use_ref,self.clash_threshold
@@ -1272,10 +1286,24 @@ class create_pdb_ensemble:
             )
             if production_pool[-1]:
                 ensemble += 1
+                # progress in the log: the first structure, half of them, and the end ##sc
+                elapsed = time.perf_counter() - t_start ##sc
+                if ensemble == 1 and n_target > 1: ##sc
+                    logger.info(f"Ensemble: first structure accepted after {len(production_pool)} attempt(s), {elapsed:.1f} s; " ##sc
+                                f"at this rate {_duration(elapsed * n_target)} for {n_target}, high as the first includes start-up") ##sc
+                elif ensemble == half and ensemble < n_target: ##sc
+                    logger.info(f"Ensemble: {ensemble}/{n_target} structures after {len(production_pool)} attempts, " ##sc
+                                f"{_duration(elapsed)}; about {_duration(elapsed / ensemble * (n_target - ensemble))} to go") ##sc
             if len(production_pool) > max_size_try:
-                print("max try for ensemble generation reached, breaking")
+                logger.warning(f"Ensemble: stopped at the limit of {max_size_try} attempts with {ensemble}/{n_target} structures") ##sc
                 break
 
+        total = time.perf_counter() - t_start ##sc
+        n_try = max(len(production_pool), 1) ##sc
+        tm = {k: v / n_try for k, v in self.timings.items()} ##sc
+        logger.info(f"Ensemble: {ensemble}/{n_target} structures in {_duration(total)}, {len(production_pool)} attempts; " ##sc
+                    f"per attempt {total / n_try:.2f} s: relax {tm['relax']:.2f} s, building {tm['build']:.2f} s, " ##sc
+                    f"clash checks {tm['clash']:.2f} s, RMSD {tm['rmsd']:.2f} s") ##sc
         return production_pool
 
     # ------------------------------------------------------------------
@@ -1478,6 +1506,7 @@ class create_pdb_ensemble:
             *True* if the structure was accepted (no clashes, RMSD within
             threshold); *False* otherwise.
         """
+        t0 = time.perf_counter() ##sc
         sampled_angles = self.sample_sidechains(sequence, angles, fitted_pops, self.sampler)
         jnp_sampled_angles = jnp.array(sampled_angles)
 
@@ -1496,8 +1525,9 @@ class create_pdb_ensemble:
         )
 
         Path(unrelaxed_path).write_text(pdb_lines)
-        check_clashes = count_clashes(unrelaxed_path,clash_overlap_threhold)
-        print(f"non-relaxed structure clashes: {check_clashes}")
+        t1 = time.perf_counter() ##sc
+        clashes_unrelaxed = count_clashes(unrelaxed_path,clash_overlap_threhold) ##sc
+        t2 = time.perf_counter() ##sc
 
         relaxed_pdb_lines = relax_sidechains(
             pdb_lines=pdb_lines,
@@ -1510,32 +1540,36 @@ class create_pdb_ensemble:
         )
         self.relax_attempts += 1
         Path(relaxed_path).write_text(relaxed_pdb_lines)
+        t3 = time.perf_counter() ##sc
 
         check_clashes = count_clashes(relaxed_path,clash_overlap_threhold)
-        
+        t4 = time.perf_counter() ##sc
+
         if use_ref:
-            print("Computing RMSD to input template structure")
+            # RMSD to the input template structure
             rmsd = compute_rmsd_to_reference_biopython(
                 self.reference_pdb_path, relaxed_path.resolve()
             )
         else:
-            print("Using ensemble as backbone choice: computing RMSD to non-relaxed structure")
+            # ensemble backbones: RMSD to the non-relaxed structure
             rmsd = compute_rmsd_to_reference_biopython(
                 unrelaxed_path.resolve(), relaxed_path.resolve()
             )
 
         os.remove(unrelaxed_path)
+        t5 = time.perf_counter() ##sc
+        for step, dt in (("build", t1 - t0), ("clash", t2 - t1 + t4 - t3), ("relax", t3 - t2), ("rmsd", t5 - t4)): ##sc
+            self.timings[step] += dt ##sc
 
         rmsd_threshold = 1 + np.log(np.sqrt(len("".join(sequence)) / 100))
-        if check_clashes == 0 and rmsd < rmsd_threshold:
-            print("relaxed structure: no clashes and rmsd under threshold, adding structure")
-            return True
-        else:
-            print(
-                f"relaxed structure clashes: {check_clashes} and rmsd: {rmsd}, removing structure"
-            )
+        accepted = check_clashes == 0 and rmsd < rmsd_threshold ##sc
+        # one line per attempt, shown with --debug-logging ##sc
+        logger.debug(f"Ensemble attempt {self.relax_attempts}: clashes {clashes_unrelaxed} before relax, {check_clashes} after; " ##sc
+                     f"RMSD {rmsd:.2f} A (threshold {rmsd_threshold:.2f}); {'accepted' if accepted else 'rejected'}; " ##sc
+                     f"{t5 - t0:.2f} s, relax {t3 - t2:.2f} s") ##sc
+        if not accepted: ##sc
             os.remove(relaxed_path)
-            return False
+        return accepted ##sc
 
     # ------------------------------------------------------------------
     # Sidechain sampling
