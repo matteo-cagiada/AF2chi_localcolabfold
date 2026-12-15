@@ -41,7 +41,7 @@ ARCH="80 90" bash src/af2chi-relax/build.sh out.so   # for given compute capabil
 
 | check | needs | what it holds |
 |---|---|---|
-| `tests/test_native_relax.py` | the library, an NVIDIA GPU, numpy (no AF2χ install) | the relax runs on this GPU: AF2χ-style members (χ1/χ2 drawn from fitted populations, side chains turned to them) relaxed with those χ restraints; time per member, χ against target, AF2χ's clash count and RMSD acceptance, the relax's own statistics. Ubiquitin is included in `tests/data/` |
+| `tests/test_native_relax.py` | the library, an NVIDIA GPU, numpy (no AF2χ install) | the relax runs on this GPU: AF2χ-style members (χ1/χ2 drawn from fitted populations, side chains turned to them) relaxed with those χ restraints; time per member and per stage of the relax, χ against target, AF2χ's clash count and RMSD acceptance, the relax's own statistics. `--with-jax` (in AF2χ's environment) runs it with JAX holding the GPU as `colabfold_batch` leaves it. Ubiquitin is included in `tests/data/` |
 | `tests/check_chi_restraints.py` with `tests/test_chi_restraints.cpp` | a C++ compiler, OpenMM (no GPU) | the native χ restraints against AF2χ's OpenMM ones, atom by atom: the same terms, energies to 1e-10, forces to 1e-6 kJ/mol/nm |
 | `tests/test_chi_restraints --errors` | a C++ compiler | refusals: a χ on a residue without one, a missing χ atom, targets for the wrong number of residues |
 | `tests/check_pipeline_copy.py` | Python | `relaxWithChi` is `omm/relax`'s `relaxProtein` plus the restraints (run after updating `omm_relax/`) |
@@ -51,7 +51,12 @@ ARCH="80 90" bash src/af2chi-relax/build.sh out.so   # for given compute capabil
 bash src/af2chi-relax/build.sh
 python src/af2chi-relax/tests/test_native_relax.py              # ubiquitin, 20 members
 python src/af2chi-relax/tests/test_native_relax.py --pdb fold_unrelaxed_rank_001_*.pdb --pops fold_rank_001_sc_pops_fitted.json -n 100 --out relaxed/
+localcolabfold/colabfold-conda/bin/python src/af2chi-relax/tests/test_native_relax.py --with-jax
 ```
+
+From af2chi-relax 2 the library times its stages (`af2chi_relax_timings`, `relax_native.last_timings()`): reading,
+cleaning and hydrogens (every pass), force field and restraints, GPU set-up (buffers, CUDA graph, first evaluation),
+minimizing, the violation check, writing.
 
 For comparison, `test_native_relax.py` on ubiquitin with AF2χ's OpenMM relax (CPU, OpenMM 8.4) standing in for the
 native one, 6 members: χ1/χ2 end a median 0.11° from their targets (max 0.7°), backbone RMSD 0.40–0.47 Å, all 6

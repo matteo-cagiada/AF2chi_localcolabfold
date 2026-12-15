@@ -1,7 +1,7 @@
 """af2chi_relax.cu's relaxWithChi must be omm/relax's relaxProtein (omm_relax/pipeline.h) plus the chi restraints.
 
-Run after updating the vendored omm_relax/ copy: it prints the code differences (comments and blank lines ignored)
-and fails if there is any other than the two marked lines.
+Run after updating the vendored omm_relax/ copy: it prints the code differences (comments, blank lines and the stage
+timers - `t = now();`, `T.<stage> += now() - t;` - ignored) and fails if there is any other than the two marked lines.
 
     python check_pipeline_copy.py
 """
@@ -26,10 +26,13 @@ def body(src, signature):
     raise ValueError(signature)
 
 
+TIMER = re.compile(r"(\bdouble )?\bt = now\(\);\s*|\bT\.\w+ \+= now\(\) - t;\s*")
+
+
 def code_lines(text):
     out = []
     for line in text.splitlines():
-        line = re.sub(r"\s*//.*$", "", line).strip()
+        line = TIMER.sub("", re.sub(r"\s*//.*$", "", line)).strip()
         if line:
             out.append(line)
     return out

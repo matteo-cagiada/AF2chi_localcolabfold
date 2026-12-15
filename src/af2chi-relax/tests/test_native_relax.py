@@ -11,13 +11,18 @@ reports:
   - how far chi1/chi2 end from their targets: with k = 10000 kJ/mol they should end within about a degree;
   - AF2chi's acceptance test: count_clashes (heavy atoms closer than 0.8 x the sum of their vdW radii) is 0, and the
     backbone (N, CA, C) RMSD to the unrelaxed member after superposition is under 1 + ln(sqrt(L/100));
-  - the relax's own numbers: energies, passes, residues still violating, and how many chi restraints it added.
+  - the relax's own numbers: energies, passes, energy evaluations, residues still violating, and how many chi
+    restraints it added;
+  - where the relax's time goes (af2chi-relax 2 on): cleaning and hydrogens, force field, GPU set-up, minimizing,
+    violation check, reading and writing, as medians over the members.
 
     bash ../build.sh                                   # builds ../libaf2chi_relax.so for this GPU
     python test_native_relax.py                        # ubiquitin (data/), 20 members
     python test_native_relax.py -n 100 --out relaxed/  # keep every member, e.g. for check_chi_restraints.py
     python test_native_relax.py --pdb fold_unrelaxed_rank_001_*.pdb --pops fold_rank_001_sc_pops_fitted.json
     python test_native_relax.py --pdb fold.pdb         # no populations: rotamer wells (-60, 180, 60) +- 10 degrees
+    python test_native_relax.py --with-jax             # with JAX holding the GPU as colabfold_batch leaves it
+                                                       # (run with AF2chi's python: needs jax with CUDA)
 
 The library is ../libaf2chi_relax.so unless --lib or AF2CHI_RELAX_LIB says otherwise.
 Exit status 1 when the library does not load, a relax fails, or a result is not finite or incomplete; numbers outside
@@ -210,6 +215,27 @@ def backbone_rmsd(ref, ref_xyz, out, out_xyz):
     return float(np.sqrt((((Q0 @ U @ D @ Vt) - P0) ** 2).sum() / len(pairs)))
 
 
+def start_jax_like_colabfold():
+    """JAX on the GPU as colabfold_batch leaves it for the ensemble: batch.py's unified memory and memory fraction
+    (unless already set), and a computation run so that its memory pool is allocated. Returns an array to keep alive."""
+    for k, v in {"TF_FORCE_UNIFIED_MEMORY": "1", "XLA_PYTHON_CLIENT_MEM_FRACTION": "4.0"}.items():
+        os.environ.setdefault(k, v)
+    import jax
+    import jax.numpy as jnp
+    x = jnp.ones((2048, 2048), dtype=jnp.float32)
+    (x @ x).block_until_ready()
+    dev = jax.devices()[0]
+    desc = f"jax {jax.__version__} on {dev.platform} ({dev.device_kind})"
+    stats = dev.memory_stats() if hasattr(dev, "memory_stats") else None
+    if stats:
+        desc += f", memory pool {stats.get('bytes_limit', 0) / 2**30:.1f} GiB, {stats.get('bytes_in_use', 0) / 2**20:.0f} MiB in use"
+    names = ("TF_FORCE_UNIFIED_MEMORY", "XLA_PYTHON_CLIENT_MEM_FRACTION", "XLA_PYTHON_CLIENT_PREALLOCATE", "XLA_PYTHON_CLIENT_ALLOCATOR")
+    print(desc + "; " + ", ".join(f"{k}={os.environ[k]}" for k in names if k in os.environ))
+    if dev.platform != "gpu":
+        print("CHECK: jax is not on the GPU here, so --with-jax tests nothing")
+    return x
+
+
 def load_relax_native(lib):
     if lib:
         os.environ["AF2CHI_RELAX_LIB"] = str(Path(lib).resolve())
@@ -233,7 +259,10 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--lib", type=Path, help=f"the library (default: $AF2CHI_RELAX_LIB, else {DEFAULT_LIB})")
     ap.add_argument("--out", type=Path, help="write each member, unrelaxed and relaxed, here")
+    ap.add_argument("--with-jax", action="store_true",
+                    help="start JAX on the GPU first, with colabfold_batch's memory settings (needs AF2chi's environment)")
     a = ap.parse_args()
+    keep = start_jax_like_colabfold() if a.with_jax else None  # noqa: F841 (holds JAX's memory during the test)
 
     pdb_path = a.pdb or DEFAULT_PDB
     pops_path = a.pops if a.pops or a.pdb else DEFAULT_POPS
@@ -275,8 +304,9 @@ def main():
     rng = np.random.default_rng(a.seed)
     heavy_in = s.heavy()
     rows = []
+    stage_times = []
     print(f"\n{'member':>6} {'time s':>7} {'chi dev med':>11} {'max':>6} {'bb RMSD':>8} {'clashes':>9} "
-          f"{'accept':>6} {'passes':>6} {'viol':>4} {'E start':>10} {'E end':>10}")
+          f"{'accept':>6} {'passes':>6} {'evals':>6} {'viol':>4} {'E start':>10} {'E end':>10}")
     print("(chi deviation in degrees, RMSD in A, clashes before -> after the relax, energies of the last pass in kcal/mol)")
     for m in range(a.members):
         targets = sample_targets(s, chis, pops, rng)
@@ -288,6 +318,9 @@ def main():
             failures.append(f"member {m}: {e}")
             print(f"{m:>6} FAILED: {e}")
             continue
+        timings = rn.last_timings() if hasattr(rn, "last_timings") else None
+        if timings:
+            stage_times.append((dt, timings))
         o = Structure(text_out)
         if a.out:
             (a.out / f"member_{m:03d}_unrelaxed.pdb").write_text(text_in)
@@ -316,7 +349,7 @@ def main():
         accepted = c_out == 0 and rmsd < rmsd_threshold
         rows.append((dt, dev, rmsd, c_out, accepted, stats))
         print(f"{m:>6} {dt:>7.3f} {np.median(dev):>11.2f} {dev.max():>6.1f} {rmsd:>8.3f} {c_in:>4}->{c_out:<4} "
-              f"{'yes' if accepted else 'no':>6} {stats['passes']:>6} {stats['residues_with_violations']:>4} "
+              f"{'yes' if accepted else 'no':>6} {stats['passes']:>6} {stats['evaluations']:>6} {stats['residues_with_violations']:>4} "
               f"{stats['initial_energy']:>10.1f} {stats['final_energy']:>10.1f}")
         if stats["final_energy"] > stats["initial_energy"]:
             checks.append(f"member {m}: energy went up ({stats['initial_energy']:.1f} -> {stats['final_energy']:.1f})")
@@ -335,6 +368,18 @@ def main():
               f"{np.percentile(devs, 95):.2f}, max {devs.max():.1f}")
         print(f"backbone RMSD to unrelaxed member: median {np.median([r[2] for r in rows]):.3f} A; "
               f"clash-free {sum(r[3] == 0 for r in rows)}/{len(rows)}; accepted {sum(r[4] for r in rows)}/{len(rows)}")
+        evals = [r[5]["evaluations"] for r in rows]
+        print(f"energy evaluations per relax: median {np.median(evals):.0f}, {min(evals)}-{max(evals)}; "
+              f"passes: {sorted(set(r[5]['passes'] for r in rows))}")
+        if stage_times:
+            med = {k: np.median([t[k] for _, t in stage_times]) * 1000 for k in stage_times[0][1]}
+            named = ("clean", "system", "gpu_setup", "minimize", "violations", "read", "write")
+            other = np.median([t["total"] - sum(t[k] for k in named) for _, t in stage_times]) * 1000
+            call = np.median([dt for dt, _ in stage_times]) * 1000
+            print("relax stages, median ms per member: " + ", ".join(f"{k.replace('_', ' ')} {med[k]:.1f}" for k in named)
+                  + f", other {other:.1f}; total {med['total']:.1f} in the library, {call:.1f} for the Python call")
+        else:
+            print("relax stages: not timed (the library predates af2chi-relax 2: rebuild it with build.sh)")
         if np.median(devs) > 2:
             checks.append(f"median chi deviation {np.median(devs):.2f} deg (expected under about 1 deg at k = 10000 kJ/mol)")
     for c in checks:

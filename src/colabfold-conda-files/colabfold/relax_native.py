@@ -24,6 +24,7 @@ import numpy as np
 
 LIBRARY_NAME = "libaf2chi_relax.so"
 KCAL = 4.184  # kJ per kcal
+TIMING_KEYS = ("read", "clean", "system", "gpu_setup", "minimize", "violations", "write", "total")
 
 _lib = None
 _load_error: Optional[str] = None
@@ -69,6 +70,9 @@ def _load():
     ]
     lib.af2chi_relax_free.restype = None
     lib.af2chi_relax_free.argtypes = [ctypes.c_void_p]
+    if hasattr(lib, "af2chi_relax_timings"):  # (af2chi-relax 2 on)
+        lib.af2chi_relax_timings.restype = ctypes.c_int
+        lib.af2chi_relax_timings.argtypes = [ctypes.POINTER(ctypes.c_double), ctypes.c_int]
     _lib = lib
     return lib
 
@@ -85,6 +89,18 @@ def available() -> Tuple[bool, str]:
     if n == 0:
         return False, "no CUDA device visible"
     return True, f"{lib.af2chi_relax_version().decode()} at {library_path()}, {n} GPU(s)"
+
+
+def last_timings() -> Optional[dict]:
+    """Seconds the last successful relax_pdb call on this thread spent per stage (TIMING_KEYS: reading, cleaning and
+    hydrogens, force field and restraints, GPU set-up, minimizing, violation check, writing, total); None when the
+    library predates the timers."""
+    lib = _load()
+    if not hasattr(lib, "af2chi_relax_timings"):
+        return None
+    out = (ctypes.c_double * len(TIMING_KEYS))()
+    lib.af2chi_relax_timings(out, len(TIMING_KEYS))
+    return dict(zip(TIMING_KEYS, list(out)))
 
 
 def chi_targets(resnames, sampled_angles: np.ndarray, res_has_chi, dict_chi2layer) -> np.ndarray:
