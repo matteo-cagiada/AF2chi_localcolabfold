@@ -16,7 +16,7 @@ echo -e "\e[36m==========================================\e[0m"
 echo -e "\e[36m AF2\u03C7 code patcher for localColabFold \e[0m"
 echo -e "\e[36m Author: Matteo Cagiada - email matteo.cagiada@bio.ku.dk  \e[0m"
 echo -e "\e[36m Date: $(date +%Y-%m-%d) \e[0m"
-echo -e "\e[36m Code for localColabFold version 1.5.5 (May,2024 update) \e[0m"
+echo -e "\e[36m Code for ColabFold 1.6.3 (main @1b5ff19, alphafold-colabfold 2.3.23) \e[0m"
 echo -e "\e[36m==========================================\e[0m"
 
 
@@ -126,5 +126,37 @@ else
 fi
 
 echo -e "\e[32m[SUCCESS]\e[0m All files copied successfully."
+
+# ================================================
+# Native GPU relax (src/af2chi-relax): build libaf2chi_relax.so next to colabfold/relax_native.py
+# Needs nvcc (CUDA 12.x): $NVCC, else the one in colabfold-conda, else nvcc on the PATH.
+# Host compiler: $CCBIN, else colabfold-conda's g++ (install_colabbatch_linux.sh installs it), else nvcc's default.
+# Without it AF2chi still runs, relaxing with OpenMM (--relax-backend auto falls back).
+# AF2CHI_SKIP_NATIVE_RELAX=1 skips this step.
+# ================================================
+
+relax_src="$source_folder/af2chi-relax"
+relax_lib="$site_packages_folder/colabfold/libaf2chi_relax.so"
+if [ "${AF2CHI_SKIP_NATIVE_RELAX:-0}" = "1" ]; then
+    echo -e "\e[33m[WARNING]\e[0m [RELAX] AF2CHI_SKIP_NATIVE_RELAX=1: native relax not built (AF2chi will relax with OpenMM)"
+elif [ -d "$relax_src" ]; then
+    nvcc_bin="${NVCC:-}"
+    if [ -z "$nvcc_bin" ] && [ -x "$destination_folder/colabfold-conda/bin/nvcc" ]; then nvcc_bin="$destination_folder/colabfold-conda/bin/nvcc"; fi
+    if [ -z "$nvcc_bin" ] && command -v nvcc >/dev/null 2>&1; then nvcc_bin=$(command -v nvcc); fi
+    ccbin="${CCBIN:-}"
+    if [ -z "$ccbin" ] && [ -x "$destination_folder/colabfold-conda/bin/x86_64-conda-linux-gnu-g++" ]; then
+        ccbin="$destination_folder/colabfold-conda/bin/x86_64-conda-linux-gnu-g++"
+    fi
+    if [ -z "$nvcc_bin" ]; then
+        echo -e "\e[33m[WARNING]\e[0m [RELAX] nvcc not found: native relax not built (AF2chi will relax with OpenMM)."
+        echo -e "\e[33m[WARNING]\e[0m [RELAX] To build it later: NVCC=/path/to/nvcc bash $relax_src/build.sh $relax_lib"
+    elif NVCC="$nvcc_bin" CCBIN="$ccbin" bash "$relax_src/build.sh" "$relax_lib"; then
+        echo -e "\e[32m[SUCCESS]\e[0m [RELAX] Built $relax_lib"
+    else
+        echo -e "\e[33m[WARNING]\e[0m [RELAX] native relax build failed (see above): AF2chi will relax with OpenMM"
+    fi
+else
+    echo -e "\e[33m[WARNING]\e[0m folder not found: $relax_src"
+fi
 
 

@@ -10,7 +10,7 @@ The code in this repository allows you to run AF2χ by downloading localColabFol
 
 ---
 
-AF2χ is currently available for the Linux distribution of localColabFold, using a stable forked repository of ColabFold [v1.5.5](https://github.com/matteo-cagiada/ColabFold-sc) (`commit: fdf3b235b88746681c46ea12bcded76ecf8e1f76` - July 2024) and Alphafold [2.3.7](https://pypi.org/project/alphafold-colabfold).
+AF2χ is currently available for Linux. It is built on [ColabFold](https://github.com/sokrypton/ColabFold) 1.6.3 (`main`, `commit: 1b5ff19cd16515b6e7d888d0ebeb3f4872ea66d9` - December 2026), with its faster AF2 kernels ([colabfold-kernels](https://pypi.org/project/colabfold-kernels)), AlphaFold [2.3.23](https://pypi.org/project/alphafold-colabfold), jax ≥ 0.6.2 and OpenMM ≥ 8.5. Earlier releases of AF2χ used ColabFold [v1.5.5](https://github.com/matteo-cagiada/ColabFold-sc) and AlphaFold 2.3.7.
 
 ### 📂 Repository layout
 
@@ -19,11 +19,22 @@ AF2χ is currently available for the Linux distribution of localColabFold, using
 | `install_colabbatch_linux.sh` | installs the localColabFold version AF2χ is built on |
 | `patcher_colabfold_linux.sh` | copies the AF2χ code and parameters into that installation |
 | `src/` | the AF2χ code and rotamer parameters applied by the patcher |
+| `src/af2chi-relax/` | the native GPU relax of the ensemble (CUDA, built by the patcher); see its README |
+| `tools/bench_relax_backends.py` | compares the native and OpenMM relax on the same ensemble members |
+| `tools/check_population_fit.py` | compares the χ-population fit with the original fit on stored AF2 angles |
 | `tools/traj2af2chi.py` | builds a template ensemble (mmCIF) from a trajectory or PDB files |
 | `tools/environment.yml`, `install_af2chi_tools.sh` | small separate environment for the tools |
 | `Containerfile` | container recipe: builds the image by running the two scripts above |
 | `af2chi-entrypoint.sh` | container entrypoint (prepares the weights directory) |
 | `run_af2chi.sh` | run the container with docker, podman or apptainer |
+
+## ✨ What's new (December 2026 update)
+
+- **ColabFold 1.6.3.** AF2χ now runs on ColabFold 1.6.3 with its faster AF2 kernels, AlphaFold 2.3.23, current jax and OpenMM 8. The installer and the container were updated accordingly; reinstall with `install_colabbatch_linux.sh` and patch again.
+
+- **Ensemble relax on the GPU (`--relax-backend`).** Relaxing each ensemble member was most of an AF2χ run (2–6 s per member with OpenMM on the CPU). AF2χ can now relax members natively on the GPU with [colabfold-cuda](https://github.com/sokrypton/colabfold-cuda)'s port of AlphaFold's amber relax, with AF2χ's χ1/χ2 restraints added (`src/af2chi-relax`). The patcher builds it when `nvcc` is available. `--relax-backend auto` (the default) uses it when it is built and a GPU is visible, else the OpenMM relax as before; `native` or `openmm` choose explicitly. The log states which one ran.
+
+- **Faster χ-population fitting.** The MaxEnt reweighting of the χ distributions is solved exactly in the two parameters its solution depends on, for all residues at once, instead of with SLSQP over the 36 bin weights. It takes under a second per protein instead of 30–80 s. On 19 stored AF2χ runs (2,315 residue-χ fits) the fitted distributions match the previous fit to a median of 2·10⁻⁷ per bin, and to within 2·10⁻² where the previous optimiser stopped short of the minimum (prolines with χ uncertainty under 2°).
 
 ## ✨ What's new (Sept-Oct 2026 update)
 
@@ -56,6 +67,8 @@ cd AF2chi_localcolabfold
 Next, you need to install a localColabFold version compatible with AF2χ. We provide an installation script `install_colabbatch_linux.sh` in the repository, which installs our tested version of localColabFold. The script is a modified version of the original installation script from the localColabFold repository, with adjustments to dependencies to maximise compatibility.
 
 **N.B.:** LocalColabFold works with **CUDA >= 12.0**. If you encounter dependency issues, refer to the [localColabFold](https://github.com/YoshitakaMo/localcolabfold) documentation for troubleshooting.
+
+The script also installs the CUDA compiler (`cuda-nvcc`, CUDA 12.8) and a C++ compiler into the environment, which the patcher uses to build AF2χ's native GPU relax.
 
 ```bash
 # Use install_colabbatch_linux.sh to install localColabFold
@@ -95,6 +108,8 @@ If localColabFold is installed in `/users/your_username/home/bin/`, the command 
 ```
 
 The patcher will replace the file in the localcolabfold installation and add the AF2χ data dependencies and parameters.
+
+It then builds the native GPU relax (`libaf2chi_relax.so`) for the GPU it sees, or for compute capability 7.5–9.0 when it sees none. If no `nvcc` is found, or the build fails, the patcher says so and AF2χ relaxes with OpenMM instead. To build it later, or for other GPUs, see [`src/af2chi-relax/README.md`](src/af2chi-relax/README.md).
 
 ---
 
@@ -162,6 +177,10 @@ AF2chi:
   --clash-threshold CLASH_THRESHOLD
                         Heavy-atom clash cutoff: atoms clash if distance < FACTOR*(r_i+r_j).
                         Higher = stricter. Usable range: 0.65-0.80. (default: 0.8)
+  --relax-backend {auto,native,openmm}
+                        Relax of the AF2chi ensemble: 'native' runs colabfold-cuda's GPU relax
+                        (libaf2chi_relax.so), 'openmm' the original PDBFixer + OpenMM relax, 'auto'
+                        native when it is built and a GPU is visible, else openmm. (default: auto)
 
 ```
 
@@ -255,7 +274,7 @@ AF2χ now supports multi-chain systems. Provide the complex as you would in Cola
 
 ### 🔹 Installing the tools environment
 
-The converter needs **MDAnalysis** for trajectory input. Keep it out of the AF2χ environment: MDAnalysis brings its own numpy/scipy constraints, and the AF2χ environment has a carefully pinned jax / tensorflow / flax stack that is not worth disturbing for a script that runs once per ensemble.
+The converter needs **MDAnalysis** for trajectory input. Keep it out of the AF2χ environment: MDAnalysis brings its own numpy/scipy constraints, and the AF2χ environment has a carefully pinned jax / OpenMM stack that is not worth disturbing for a script that runs once per ensemble.
 
 ```bash
 # creates ./af2chi-tools-env with python, MDAnalysis and Biopython
@@ -608,6 +627,10 @@ export LD_LIBRARY_PATH=/<path_to_your_installation>/localcolabfold/colabfold-con
 ```
 
 If issues persist, you may need to install the correct version of **GCC** (the missing library is usually specified in the error message). For more information, refer to the [GCC installation guide](https://gcc.gnu.org/install/).
+
+#### ❌ Issue: the log says `Relax backend: openmm ... native relax unavailable`
+
+✅ **Fix:** the native GPU relax was not built, or it sees no GPU. The message gives the reason. Build it with `NVCC=/path/to/nvcc bash src/af2chi-relax/build.sh <site-packages>/colabfold/libaf2chi_relax.so`, or point `AF2CHI_RELAX_LIB` at a library built elsewhere. `--relax-backend native` makes AF2χ stop with this reason instead of falling back to OpenMM.
 
 #### ❌ Issue: GPU Memory Conflicts with Multiple GPUs / Defining a Specific GPU for AF2χ
 

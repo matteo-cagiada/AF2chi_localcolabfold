@@ -15,6 +15,9 @@
 ARG CUDA_BASE=docker.io/nvidia/cuda:12.2.2-base-ubuntu22.04
 ARG MICROMAMBA_VERSION=2.0.5
 ARG AF2CHI_HOME=/opt/af2chi
+# keep in step with install_colabbatch_linux.sh
+ARG COLABFOLD_COMMIT=1b5ff19cd16515b6e7d888d0ebeb3f4872ea66d9
+ARG CUDA_VERSION=12.8
 
 # -----------------------------------------------------------------------------
 # Stage 1: build the environment
@@ -23,6 +26,8 @@ FROM ${CUDA_BASE} AS builder
 
 ARG MICROMAMBA_VERSION
 ARG AF2CHI_HOME
+ARG COLABFOLD_COMMIT
+ARG CUDA_VERSION
 ARG BAKE_PARAMS=false
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -40,48 +45,45 @@ RUN curl -Ls "https://micro.mamba.pm/api/micromamba/linux-64/${MICROMAMBA_VERSIO
 
 # --- conda-level dependencies -------------------------------------------------
 # Same pins as install_colabbatch_linux.sh. git is needed for the pip git+ URL.
+# The CUDA compiler that builds the native relax goes in a separate prefix, left behind in this stage.
 RUN micromamba create -y -p "${ENVDIR}" \
       -c conda-forge -c bioconda \
       git \
-      python=3.10 \
-      openmm=7.7.0 \
-      pdbfixer \
+      python=3.12 \
       kalign2=2.04 \
       hhsuite=3.3.0 \
-      mmseqs2=15.6f452 \
-      setuptools=80.9.0 && \
+      mmseqs2=15.6f452 && \
+    micromamba create -y -p /opt/buildtools -c conda-forge \
+      "cuda-version=${CUDA_VERSION}" cuda-nvcc cuda-cudart-dev "gxx_linux-64>=11,<14" && \
     micromamba clean --all --yes
 
 ENV PATH=${ENVDIR}/bin:${PATH}
 
 # --- python-level dependencies ------------------------------------------------
-# Order mirrors the install script: the AF2chi ColabFold fork goes in first,
-# the PyPI pins afterwards resolve as already satisfied.
-RUN pip install --no-cache-dir --no-warn-conflicts \
-      "colabfold[alphafold-without-jax] @ git+https://github.com/matteo-cagiada/ColabFold-sc" && \
-    pip install --no-cache-dir "colabfold==1.5.5" "alphafold-colabfold==2.3.7" && \
-    pip install --no-cache-dir --upgrade tensorflow && \
-    pip install --no-cache-dir silence_tensorflow && \
-    pip install --no-cache-dir --upgrade "flax==0.10.0" "orbax-checkpoint==0.6.0" && \
-    pip install --no-cache-dir --upgrade "jax[cuda12_pip]==0.4.28" \
-      -f https://storage.googleapis.com/jax-releases/jax_cuda_releases.html
+# Same as the install script: ColabFold at the commit AF2chi is patched against, jax and OpenMM for CUDA 12.
+RUN pip install --no-cache-dir \
+      "colabfold[alphafold,openmm] @ git+https://github.com/sokrypton/ColabFold@${COLABFOLD_COMMIT}" \
+      "jax[cuda12]>=0.6.2,<0.12" \
+      "openmm[cuda12]>=8.5,<9"
 
 # --- AF2chi patch -------------------------------------------------------------
 # patcher_colabfold_linux.sh expects <dir>/colabfold-conda/lib/python*/site-packages
 # and copies src/af2chi-params into <dir>/colabfold, which must already exist.
+# It also builds the native GPU relax. No GPU is visible here, so build.sh compiles
+# for compute capability 7.5 to 9.0 (T4 to H100) plus PTX for newer cards.
 RUN mkdir -p "${DATADIR}"
 COPY . /src
 WORKDIR /src
 RUN chmod +x patcher_colabfold_linux.sh && \
-    ./patcher_colabfold_linux.sh "${AF2CHI_HOME}"
+    NVCC=/opt/buildtools/bin/nvcc CCBIN=/opt/buildtools/bin/x86_64-conda-linux-gnu-g++ \
+    ./patcher_colabfold_linux.sh "${AF2CHI_HOME}" && \
+    test -f "$(echo ${ENVDIR}/lib/python3.*/site-packages/colabfold)/libaf2chi_relax.so"
 
 # --- environment fixups -------------------------------------------------------
 # Applied after patching, because the patcher replaces some of these files.
 # Each sed is a no-op once its pattern is gone, so this stays idempotent.
-RUN cd "${ENVDIR}/lib/python3.10/site-packages/colabfold" && \
-    sed -i -e "s#from matplotlib import pyplot as plt#import matplotlib\nmatplotlib.use('Agg')\nimport matplotlib.pyplot as plt#g" plot.py && \
+RUN cd "${ENVDIR}"/lib/python3.*/site-packages/colabfold && \
     sed -i -e "s#appdirs.user_cache_dir(__package__ or \"colabfold\")#\"${DATADIR}\"#g" download.py && \
-    sed -i -e "s#from io import StringIO#from io import StringIO\nfrom silence_tensorflow import silence_tensorflow\nsilence_tensorflow()#g" batch.py && \
     grep -q "${DATADIR}" download.py
 
 # --- AlphaFold2 weights -------------------------------------------------------
@@ -125,11 +127,14 @@ ENV PATH=${AF2CHI_HOME}/colabfold-conda/bin:${PATH} \
     MPLBACKEND=agg \
     PYTHONUNBUFFERED=TRUE
 
-# Build-time smoke test: the CLI imports and the AF2chi flags are present.
+# Build-time smoke test: the CLI imports, the AF2chi flags are present, and the
+# native relax library loads (it reports no GPU here, which is expected).
 RUN colabfold_batch --help > /tmp/help.txt && \
     grep -q -- "--af2chi-backbone" /tmp/help.txt && \
     grep -q -- "--af2chi-ensemble" /tmp/help.txt && \
-    rm /tmp/help.txt
+    grep -q -- "--relax-backend" /tmp/help.txt && \
+    rm /tmp/help.txt && \
+    python3 -c "import ctypes, colabfold.relax_native as r; ctypes.CDLL(r.library_path()); print(r.available())"
 
 # Entrypoint: prepares the weights directory so ColabFold's own first-run
 # download works against whatever is mounted at /cache.

@@ -28,7 +28,6 @@ import os
 import warnings
 import logging ##sc
 from dataclasses import dataclass, field
-from multiprocessing import Pool
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional
 import json
@@ -64,6 +63,7 @@ from alphafold.model.all_atom_multimer import (
 from alphafold.model.geometry.rigid_matrix_vector import Rigid3Array
 
 import colabfold.relax_sc as relax
+import colabfold.relax_native as relax_native ##sc native GPU relax (colabfold-cuda omm/relax)
 from colabfold.download import default_data_dir
 
 logger = logging.getLogger(__name__) ##sc
@@ -87,6 +87,7 @@ def get_config(
     struct_weight: float = 0.85,
     n_struct_ensemble: int = 100,
     use_gpu_relax: bool = True,
+    relax_backend: str = "auto",
 ) -> ConfigDict:
     """Build and return a :class:`ml_collections.ConfigDict` with all runtime parameters.
 
@@ -106,6 +107,14 @@ def get_config(
         rotamer library prior (0 – 1).
     n_struct_ensemble:
         Number of structures to generate in the ensemble.
+    use_gpu_relax:
+        Run the OpenMM relax on the CUDA platform (openmm backend only).
+    relax_backend:
+        ``"native"`` (libaf2chi_relax.so, colabfold-cuda's omm/relax on the GPU),
+        ``"openmm"`` (PDBFixer + OpenMM, the original AF2chi relax) or
+        ``"auto"`` (native when the library loads and sees a GPU, else openmm).
+        With ``"auto"`` the environment variable ``AF2CHI_RELAX_BACKEND`` can
+        choose instead.
 
     Returns
     -------
@@ -129,6 +138,7 @@ def get_config(
 
     ## setup gpu/cpu relaxation
     config.use_gpu_relax = use_gpu_relax
+    config.relax_backend = relax_backend
 
     #if path_rot_lib != None:
     #    config.rot_lib = pd.read_csv(path_rot_lib, index_col=0)
@@ -319,6 +329,43 @@ def patch_openmm():
 # Amber relaxation wrapper
 # ---------------------------------------------------------------------------
 
+RELAX_BACKENDS = ("auto", "native", "openmm")
+_resolved_relax_backends: Dict[str, str] = {}
+
+
+def resolve_relax_backend(requested: str = "auto") -> str:
+    """The relax backend to use: ``"native"`` or ``"openmm"``.
+
+    ``requested`` is the config's (``--relax-backend``). ``"auto"`` lets the
+    environment variable ``AF2CHI_RELAX_BACKEND`` choose, and otherwise takes
+    the native relax when libaf2chi_relax.so loads and sees a GPU, else
+    OpenMM. ``"native"`` raises if the native relax is unavailable. The
+    choice is logged once and kept for the process.
+    """
+    requested = (requested or "auto").lower()
+    if requested == "auto":
+        requested = os.environ.get("AF2CHI_RELAX_BACKEND", "auto").lower()
+    if requested not in RELAX_BACKENDS:
+        raise ValueError(f"relax backend must be one of {RELAX_BACKENDS}, got {requested!r}")
+    if requested in _resolved_relax_backends:
+        return _resolved_relax_backends[requested]
+    if requested == "openmm":
+        chosen = "openmm"
+        logger.info("Relax backend: openmm (PDBFixer + OpenMM)")
+    else:
+        ok, why = relax_native.available()
+        if ok:
+            chosen = "native"
+            logger.info(f"Relax backend: native GPU relax ({why})")
+        elif requested == "native":
+            raise RuntimeError(f"relax backend 'native' requested but unavailable: {why}")
+        else:
+            chosen = "openmm"
+            logger.info(f"Relax backend: openmm (PDBFixer + OpenMM); native relax unavailable: {why}")
+    _resolved_relax_backends[requested] = chosen
+    return chosen
+
+
 def relax_sidechains(
     pdb_filename=None,
     sampled_angles=None,
@@ -328,6 +375,7 @@ def relax_sidechains(
     use_gpu: bool = True,
     max_iterations: int = 0,
     stiffness: float = 1.0,
+    seed: int = 0,
 ):
     """Run Amber sidechain relaxation on a protein structure.
 
@@ -341,30 +389,58 @@ def relax_sidechains(
     sampled_angles:
         Sampled torsion angles forwarded to the custom Amber relaxer.
     config:
-        Runtime configuration (forwarded to the relaxer).
+        Runtime configuration (forwarded to the relaxer). Its
+        ``relax_backend`` picks the backend (see :func:`resolve_relax_backend`).
     pdb_lines:
         PDB file content as a string.
     pdb_obj:
         Pre-parsed :class:`alphafold.common.protein.Protein` object.
     use_gpu:
-        Whether to run OpenMM on the GPU.
+        Whether to run OpenMM on the GPU (openmm backend only).
     max_iterations:
         Maximum number of Amber minimisation steps (0 = until convergence).
     stiffness:
         Force-constant (kcal/mol/Å²) applied to positional restraints.
+    seed:
+        Seeds the hydrogens' placement (native backend only; OpenMM's is unseeded).
 
     Returns
     -------
     str
         Relaxed structure as a PDB-format string.
     """
-    if "relax" not in dir():
-        patch_openmm()
-
     if pdb_obj is None:
         if pdb_lines is None:
             pdb_lines = Path(pdb_filename).read_text()
         pdb_obj = from_pdb_string(pdb_lines)
+
+    backend = resolve_relax_backend(getattr(config, "relax_backend", "auto") if config is not None else "auto")
+
+    if backend == "native":
+        targets = None
+        if sampled_angles is not None:
+            resnames = [
+                residue_constants.restype_1to3.get(residue_constants.restypes[a], "UNK") if a < len(residue_constants.restypes) else "UNK"
+                for a in np.asarray(pdb_obj.aatype)
+            ]
+            targets = relax_native.chi_targets(resnames, sampled_angles, config.res_has_chi, config.dict_chi2layer)
+        # the same text the OpenMM path relaxes (amber_minimize.clean_protein writes the Protein with to_pdb)
+        relaxed_pdb_lines, _ = relax_native.relax_pdb(
+            to_pdb(pdb_obj),
+            targets,
+            stiffness=stiffness,
+            tolerance=2.39,
+            max_outer_iterations=3,
+            max_iterations=max_iterations,
+            seed=seed,
+        )
+        # the check AmberRelaxation.process makes on its output
+        relax.utils.assert_equal_nonterminal_atom_types(
+            from_pdb_string(relaxed_pdb_lines).atom_mask, pdb_obj.atom_mask
+        )
+        return relaxed_pdb_lines
+
+    patch_openmm()
 
     amber_relaxer = relax.AmberRelaxation(
         max_iterations=max_iterations,
@@ -379,6 +455,224 @@ def relax_sidechains(
 
     relaxed_pdb_lines, _, _ = amber_relaxer.process(prot=pdb_obj)
     return relaxed_pdb_lines
+
+
+# ---------------------------------------------------------------------------
+# MaxEnt reweighting of the chi distributions
+# ---------------------------------------------------------------------------
+#
+# For each residue and each theta in config.thetas the populations w over the 36 bins (angles a_i) minimise
+#
+#     L(w) = [0.5 chi2(w) - theta S(w || w0)] / theta,     S(w || w0) = -sum_i w_i log(w_i / w0_i),
+#     chi2(w) = (d(circular mean of w, target) / err)^2,
+#
+# with sum w = 1; the theta kept is the largest with chi2 <= 1, else the one with the least chi2. The original code
+# (maxent_fit_reference) minimises over all 36 weights with SLSQP from w0, on finite differences. Here the same
+# minimum is found in two dimensions: L depends on w only through S and the circular mean, and setting dL/dw_i to
+# zero under sum w = 1 gives
+#
+#     log(w_i / w0_i) = const - (d / (theta err^2 R)) sin(a_i - m)       (m, R: the mean direction and length of w)
+#
+# so the minimiser is w(lam) = w0 exp(lam_1 sin a + lam_2 cos a) / Z for some lam in R^2. L(lam) is minimised by
+# Newton's method from lam = 0 (w = w0, where SLSQP starts too), for every residue and theta at once.
+
+
+def _wrap_angle(x):
+    """x wrapped to [-pi, pi)."""
+    return (x + np.pi) % (2 * np.pi) - np.pi
+
+
+def _maxent_terms(lam, log_w0, F, target, k, hessian=True):
+    """L(lam) and, if hessian, its gradient and Hessian; all batched over the leading axis.
+
+    lam (B, 2); log_w0 (B, n); F (n, 2): sin a, cos a of the bins; target (B,) radians; k (B,) = 1 / (theta err^2).
+    """
+    z = log_w0 + lam @ F.T
+    zmax = z.max(axis=1, keepdims=True)
+    e = np.exp(z - zmax)
+    Z = e.sum(axis=1, keepdims=True)
+    w = e / Z
+    lse = (zmax + np.log(Z))[:, 0]
+    E = w @ F                                        # (B, 2): sum w sin a, sum w cos a
+    u, v = E[:, 0], E[:, 1]
+    m = np.arctan2(u, v)
+    d = _wrap_angle(m - target)
+    kl = np.einsum("bi,bi->b", w, z - lse[:, None] - log_w0)   # sum w log(w / w0), as log w = z - lse(z)
+    L = kl + 0.5 * k * d * d
+    if not hessian:
+        return L, w
+    R2 = u * u + v * v
+    dev = F[None, :, :] - E[:, None, :]              # (B, n, 2)
+    wd = w[:, :, None] * dev
+    C = np.einsum("bnj,bnl->bjl", wd, dev)            # covariance of f under w
+    K3 = np.einsum("bnj,bnl,bnq->bjlq", wd, dev, dev) # its third cumulant
+    h = np.stack([v, -u], axis=1) / R2[:, None]       # d m / d E
+    gm = np.einsum("bjl,bl->bj", C, h)                # d m / d lam
+    grad = np.einsum("bjl,bl->bj", C, lam) + (k * d)[:, None] * gm
+    R4 = R2 * R2
+    HE = np.empty((len(u), 2, 2))                     # d2 m / dE2
+    HE[:, 0, 0] = -2 * u * v / R4
+    HE[:, 1, 1] = 2 * u * v / R4
+    HE[:, 0, 1] = HE[:, 1, 0] = (u * u - v * v) / R4
+    Hm = np.einsum("bjlq,bq->bjl", K3, h) + np.einsum("bjp,bpq,bql->bjl", C, HE, C)
+    H = (C + np.einsum("bjlq,bq->bjl", K3, lam)
+         + k[:, None, None] * (np.einsum("bj,bl->bjl", gm, gm) + d[:, None, None] * Hm))
+    return L, w, grad, H
+
+
+def maxent_fit_batch(w0, dihedral_angles, target_deg, err_deg, thetas, max_iter: int = 200) -> np.ndarray:
+    """The MaxEnt-reweighted populations of many residues' chi (see above).
+
+    w0:               (R, n) prior populations over the bins (zeros are taken as 1e-32, as the original does)
+    dihedral_angles:  (n,) bin centres, degrees
+    target_deg:       (R,) the AF2 internal layers' circular mean, degrees
+    err_deg:          (R,) its uncertainty (twice their circular std), degrees
+    thetas:           the regularisation values scanned
+
+    Residues whose err is not positive or whose fit does not converge are fitted by maxent_fit_reference.
+    Returns (R, n).
+    """
+    w0 = np.array(w0, dtype=np.float64, ndmin=2)
+    w0[w0 == 0.0] = 1e-32
+    R, n = w0.shape
+    a = np.deg2rad(np.asarray(dihedral_angles, dtype=np.float64))
+    F = np.stack([np.sin(a), np.cos(a)], axis=1)
+    target_deg = np.broadcast_to(np.asarray(target_deg, dtype=np.float64), (R,))
+    err_deg = np.broadcast_to(np.asarray(err_deg, dtype=np.float64), (R,))
+    target, err = np.deg2rad(target_deg), np.deg2rad(err_deg)
+    thetas = np.asarray(thetas, dtype=np.float64)
+    T = len(thetas)
+
+    out = np.empty((R, n))
+    ok_res = np.isfinite(target) & np.isfinite(err) & (err > 0)
+    E0 = w0 @ F
+    ok_res &= (E0 ** 2).sum(1) > 1e-20               # w0 has a mean direction
+    idx = np.flatnonzero(ok_res)
+
+    if len(idx):
+        # one problem per (residue, theta)
+        log_w0 = np.repeat(np.log(w0[idx]), T, axis=0)
+        tgt = np.repeat(target[idx], T)
+        k = 1.0 / (np.tile(thetas, len(idx)) * np.repeat(err[idx], T) ** 2)
+        B = len(tgt)
+        lam = np.zeros((B, 2))
+        active = np.ones(B, bool)
+        converged = np.zeros(B, bool)
+        for _ in range(max_iter):
+            ia = np.flatnonzero(active)
+            if not len(ia):
+                break
+            L, w, g, H = _maxent_terms(lam[ia], log_w0[ia], F, tgt[ia], k[ia])
+            # Newton step on H made positive definite (2x2: shift by the smallest eigenvalue when needed)
+            tr = H[:, 0, 0] + H[:, 1, 1]
+            det = H[:, 0, 0] * H[:, 1, 1] - H[:, 0, 1] ** 2
+            disc = np.sqrt(np.maximum(tr * tr / 4 - det, 0.0))
+            lmin = tr / 2 - disc
+            scale = np.maximum(np.abs(tr), 1e-300)
+            shift = np.where(lmin > 1e-10 * scale, 0.0, -lmin + 1e-6 * scale)
+            H = H + shift[:, None, None] * np.eye(2)
+            det = H[:, 0, 0] * H[:, 1, 1] - H[:, 0, 1] ** 2
+            step = -np.stack([H[:, 1, 1] * g[:, 0] - H[:, 0, 1] * g[:, 1],
+                              H[:, 0, 0] * g[:, 1] - H[:, 0, 1] * g[:, 0]], axis=1) / det[:, None]
+            slope = (g * step).sum(1)
+            # Newton decrement: done when the predicted decrease is at the level of rounding in L
+            done = -slope <= 1e-14 * np.maximum(1.0, np.abs(L))
+            converged[ia[done]] = True
+            active[ia[done]] = False
+            keep = ~done
+            ia, L, step, slope = ia[keep], L[keep], step[keep], slope[keep]
+            # backtracking (Armijo)
+            t = np.ones(len(ia))
+            pending = np.ones(len(ia), bool)
+            for _ in range(60):
+                ip = np.flatnonzero(pending)
+                if not len(ip):
+                    break
+                trial = lam[ia[ip]] + t[ip, None] * step[ip]
+                Lt, _ = _maxent_terms(trial, log_w0[ia[ip]], F, tgt[ia[ip]], k[ia[ip]], hessian=False)
+                good = Lt <= L[ip] + 1e-4 * t[ip] * slope[ip]
+                lam[ia[ip[good]]] = trial[good]
+                pending[ip[good]] = False
+                t[ip[~good]] *= 0.5
+            # no decrease along the Newton direction: at the minimum to rounding
+            stalled = ia[pending]
+            converged[stalled] = True
+            active[stalled] = False
+
+        _, w = _maxent_terms(lam, log_w0, F, tgt, k, hessian=False)
+        w = np.maximum(w, 1e-32)                      # the original's lower bound
+        w /= w.sum(1, keepdims=True)
+        m = np.arctan2(w @ F[:, 0], w @ F[:, 1])
+        chi2 = (_wrap_angle(m - tgt) ** 2 * k * np.tile(thetas, len(idx))).reshape(len(idx), T)
+        w = w.reshape(len(idx), T, n)
+        conv = converged.reshape(len(idx), T).all(1)
+        for j, r in enumerate(idx):
+            if not conv[j]:
+                ok_res[r] = False
+                continue
+            sel = np.flatnonzero(chi2[j] <= 1.0)
+            out[r] = w[j, sel[-1] if len(sel) else int(np.argmin(chi2[j]))]
+
+    for r in np.flatnonzero(~ok_res):
+        out[r] = maxent_fit_reference(w0[r].copy(), dihedral_angles, target_deg[r], err_deg[r], thetas)
+    return out
+
+
+def maxent_fit(w0, dihedral_angles, target_deg, err_deg, thetas) -> np.ndarray:
+    """maxent_fit_batch for one residue."""
+    return maxent_fit_batch(np.asarray(w0)[None], dihedral_angles, [target_deg], [err_deg], thetas)[0]
+
+
+def maxent_fit_reference(w0, dihedral_angles, target_deg, err_deg, thetas) -> np.ndarray:
+    """The original AF2chi MaxEnt fit (SLSQP on finite differences), unchanged."""
+    warnings.filterwarnings("ignore")
+
+    def maxent_loss(w1, w0, dihedral_angles, dihedral_avg_AF, dihedral_avg_AF_err, theta):
+        dihedral_avg_calc = np.rad2deg(circweightedmean(np.deg2rad(dihedral_angles), weights=w1))
+        chisquare = eval_chisquare(dihedral_avg_calc, dihedral_avg_AF, dihedral_avg_AF_err)
+        L = 0.5 * chisquare - theta * (-np.sum(w1 * np.log(w1 / w0)))
+        return L / theta
+
+    def eval_chisquare(angle1, angle2, angle_err):
+        return np.square(diff_angles(np.deg2rad(angle1), np.deg2rad(angle2)) / np.deg2rad(angle_err))
+
+    def diff_angles(angle1, angle2):
+        return np.angle(np.exp(1j * (angle1 - angle2)))
+
+    def circweightedmean(angles, weights=None):
+        if weights is None:
+            weights = np.ones(len(angles))
+        weights_norm = weights / np.sum(weights)
+        if np.all(weights_norm == weights_norm[0]):
+            sin_avg, cos_avg = 0.0, 0.0
+        else:
+            sin_avg = np.sum(weights_norm * np.sin(angles))
+            cos_avg = np.sum(weights_norm * np.cos(angles))
+        return np.arctan2(sin_avg, cos_avg)
+
+    bnds = ((1e-32, 1),) * len(w0)
+    constraints = ({"type": "eq", "fun": lambda x: np.sum(x) - 1},)
+
+    fitted_pops_vs_theta = []
+    chisquare_vs_theta = np.zeros(len(thetas))
+    for j, theta in enumerate(thetas):
+        args = (w0, dihedral_angles, target_deg, err_deg, theta)
+        min_result = minimize(maxent_loss, w0, args=args, bounds=bnds, constraints=constraints,
+                              method="SLSQP", options={"ftol": 1e-12})
+        weights_fit = min_result["x"]
+        weights_fit /= np.sum(weights_fit)
+        chisquare_vs_theta[j] = eval_chisquare(
+            np.rad2deg(circweightedmean(np.deg2rad(dihedral_angles), weights=weights_fit)),
+            target_deg,
+            err_deg,
+        )
+        fitted_pops_vs_theta.append(weights_fit)
+
+    if np.any(chisquare_vs_theta <= 1.0):
+        idx = np.argwhere(chisquare_vs_theta <= 1.0).flatten()[-1]
+    else:
+        idx = np.argmin(chisquare_vs_theta)
+    return np.array(fitted_pops_vs_theta[idx])
 
 
 # ---------------------------------------------------------------------------
@@ -579,21 +873,23 @@ class af2sidechain_pops:
             )
 
         fitted_pops_residues, prior_pops_residues = {}, {}
+        if not res_list:
+            return fitted_pops_residues, prior_pops_residues
 
-        pool = Pool(self.config.pool_cpus)
-        results = pool.starmap(
-            self.maxent_rw_populations,
-            [
-                (res, chi_internal_layers_mean, chi_internal_layers_std, prior_comb, self.config)
-                for res in res_list
-            ],
+        # all residues in one batched fit (maxent_fit_batch); maxent_rw_populations fits one
+        resnums = np.array([int(res[3:]) for res in res_list])
+        w0 = np.array([prior_comb[res] for res in res_list], dtype=np.float64)
+        w0[w0 == 0.0] = 1e-32  # weights cannot be exactly zero in MaxEnt
+        fitted = maxent_fit_batch(
+            w0,
+            self.config.dihedral_angles,
+            np.rad2deg(chi_internal_layers_mean[resnums - 1]),
+            2.0 * np.rad2deg(chi_internal_layers_std[resnums - 1]),
+            self.config.thetas,
         )
-        pool.close()
-        pool.join()
-
-        for res, fitted_pops, prior_pops in results:
-            fitted_pops_residues[res] = list(fitted_pops)
-            prior_pops_residues[res] = list(prior_pops)
+        for res, w_fit, w_prior in zip(res_list, fitted, w0):
+            fitted_pops_residues[res] = list(w_fit)
+            prior_pops_residues[res] = list(w_prior)
 
         return fitted_pops_residues, prior_pops_residues
 
@@ -815,7 +1111,7 @@ class af2sidechain_pops:
         The optimisation finds the population vector *w* that minimises the
         relative entropy with respect to *prior_combined[res]* while
         satisfying ``chi2 ≤ 1`` against the AF2-predicted mean and
-        uncertainty.
+        uncertainty (see :func:`maxent_fit`).
 
         Parameters
         ----------
@@ -835,99 +1131,19 @@ class af2sidechain_pops:
         list
             ``[res, fitted_populations, prior_populations]``
         """
-        warnings.filterwarnings("ignore")
-
-        # ----- nested helper functions ------------------------------------
-
-        def maxent_loss(w1, w0, dihedral_angles, dihedral_avg_AF, dihedral_avg_AF_err, theta):
-            """MaxEnt objective: 0.5 * chi2 - theta * S(w1 || w0), normalised by theta."""
-            dihedral_avg_calc = np.rad2deg(
-                circweightedmean(np.deg2rad(dihedral_angles), weights=w1)
-            )
-            chisquare = eval_chisquare(dihedral_avg_calc, dihedral_avg_AF, dihedral_avg_AF_err)
-            L = 0.5 * chisquare - theta * (-np.sum(w1 * np.log(w1 / w0)))
-            return L / theta
-
-        def eval_chisquare(angle1: float, angle2: float, angle_err: float) -> float:
-            """Chi-squared statistic for the difference between two angles."""
-            return np.square(
-                diff_angles(np.deg2rad(angle1), np.deg2rad(angle2)) / np.deg2rad(angle_err)
-            )
-
-        def theta_loc(thetas, chisquare):
-            """Select the regularisation parameter theta.
-
-            Chooses the largest theta with chi2 ≤ 1; falls back to the
-            theta that minimises chi2 when none satisfy that criterion.
-            """
-            if np.any(chisquare <= 1.0):
-                idx = np.argwhere(chisquare <= 1.0).flatten()[-1]
-            else:
-                idx = np.argmin(chisquare)
-            return thetas[idx], idx
-
-        def diff_angles(angle1: float, angle2: float) -> float:
-            """Signed circular difference between two angles (radians)."""
-            return np.angle(np.exp(1j * (angle1 - angle2)))
-
-        def circweightedmean(angles, weights=None):
-            """Circular weighted mean of *angles* (radians)."""
-            if weights is None:
-                weights = np.ones(len(angles))
-            weights_norm = weights / np.sum(weights)
-            if np.all(weights_norm == weights_norm[0]):
-                sin_avg, cos_avg = 0.0, 0.0
-            else:
-                sin_avg = np.sum(weights_norm * np.sin(angles))
-                cos_avg = np.sum(weights_norm * np.cos(angles))
-            return np.arctan2(sin_avg, cos_avg)
-
-        # ----- residue-level setup ----------------------------------------
-
         resnum = int(res[3:])
         chi_avg_target = np.rad2deg(chi_internal_layers_mean[resnum - 1])
         chi_err_target = 2.0 * float(np.rad2deg(chi_internal_layers_std[resnum - 1]))
 
-        if np.any(prior_combined[res] == np.nan):
+        if np.any(prior_combined[res] == np.nan):  # (never true: kept as the original has it)
             return [res, prior_combined[res], prior_combined[res]]
 
         w0 = prior_combined[res]
         # Weights cannot be exactly zero in MaxEnt.
         w0[w0 == 0.0] = 1e-32
 
-        bnds = ((1e-32, 1),) * len(w0)
-        constraints = ({"type": "eq", "fun": lambda x: np.sum(x) - 1},)
-
-        # ----- theta sweep ------------------------------------------------
-
-        fitted_pops_vs_theta = []
-        chisquare_vs_theta = np.zeros(len(config.thetas))
-
-        for j, theta in enumerate(config.thetas):
-            args = (w0, config.dihedral_angles, chi_avg_target, chi_err_target, theta)
-            min_result = minimize(
-                maxent_loss,
-                w0,
-                args=args,
-                bounds=bnds,
-                constraints=constraints,
-                method="SLSQP",
-                options={"ftol": 1e-12},
-            )
-            weights_fit = min_result["x"]
-            weights_fit /= np.sum(weights_fit)
-
-            chisquare_vs_theta[j] = eval_chisquare(
-                np.rad2deg(
-                    circweightedmean(np.deg2rad(config.dihedral_angles), weights=weights_fit)
-                ),
-                chi_avg_target,
-                chi_err_target,
-            )
-            fitted_pops_vs_theta.append(weights_fit)
-
-        theta_sel, idx = theta_loc(config.thetas, chisquare_vs_theta)
-        return [res, np.array(fitted_pops_vs_theta[idx]), np.array(w0)]
+        fitted = maxent_fit(w0, config.dihedral_angles, chi_avg_target, chi_err_target, config.thetas)
+        return [res, fitted, np.array(w0)]
 
 
 # ---------------------------------------------------------------------------
@@ -990,6 +1206,7 @@ class create_pdb_ensemble:
         self.stiffness = stiffness
         self.use_ref = use_ref
         self.clash_threshold = clash_threshold
+        self.relax_attempts = 0  # seeds the native relax's hydrogen placement, one seed per attempt
 
     def __call__(
         self,
@@ -1289,7 +1506,9 @@ class create_pdb_ensemble:
             use_gpu=getattr(self.config, "use_gpu_relax", True),
             max_iterations=0,
             stiffness=self.stiffness,
+            seed=self.relax_attempts,
         )
+        self.relax_attempts += 1
         Path(relaxed_path).write_text(relaxed_pdb_lines)
 
         check_clashes = count_clashes(relaxed_path,clash_overlap_threhold)

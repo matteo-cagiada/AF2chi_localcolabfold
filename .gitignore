@@ -4,3 +4,6 @@ localcolabfold/
 *.tar
 weights/
 out/
+__pycache__/
+*.so
+src/af2chi-relax/tests/test_chi_restraints
