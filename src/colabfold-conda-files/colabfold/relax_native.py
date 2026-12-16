@@ -34,6 +34,15 @@ class NativeRelaxError(RuntimeError):
     """The native relax could not be loaded, or failed on a structure."""
 
 
+def _pad_end(pdb: str) -> str:
+    """omm's writer ends the PDB with a bare 'END'; Biopython's PDBParser knows only 'END   ' and warns on every file
+    (af2sidechains_multi.count_clashes parses each member). Pad it to 80 columns, as AlphaFold's to_pdb writes it."""
+    lines = pdb.splitlines()
+    if lines and lines[-1].strip() == "END":
+        lines[-1] = "END".ljust(80)
+    return "\n".join(lines) + "\n"
+
+
 def library_path() -> Path:
     env = os.environ.get("AF2CHI_RELAX_LIB")
     return Path(env) if env else Path(__file__).resolve().parent / LIBRARY_NAME
@@ -162,7 +171,7 @@ def relax_pdb(
     if rc != 0:
         raise NativeRelaxError(lib.af2chi_relax_last_error().decode())
     try:
-        text = ctypes.string_at(out.value).decode()
+        text = _pad_end(ctypes.string_at(out.value).decode())
     finally:
         lib.af2chi_relax_free(out)
     keys = ("initial_energy", "final_energy", "rmsd", "passes", "evaluations",
