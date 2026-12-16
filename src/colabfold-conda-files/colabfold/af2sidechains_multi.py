@@ -1219,6 +1219,8 @@ class create_pdb_ensemble:
         self.clash_threshold = clash_threshold
         self.relax_attempts = 0  # seeds the native relax's hydrogen placement, one seed per attempt
         self.timings = {"build": 0.0, "clash": 0.0, "relax": 0.0, "rmsd": 0.0}  ##sc seconds over all attempts
+        self._has_chi = None  ##sc {restype: {"chi1": bool, "chi2": bool}}, read from config.res_has_chi once
+        self._atom37_builders = {}  ##sc the jitted frames + torsions -> atom37 positions (monomer, multimer), compiled at first use
 
     def __call__(
         self,
@@ -1602,10 +1604,13 @@ class create_pdb_ensemble:
         """
         sampled_angles = angles.copy()
         sequence = seq2seq("".join(sequence))
+        if self._has_chi is None: ##sc the table once, not a pandas query per residue and chi (~1 ms each)
+            self._has_chi = {row.restype: {"chi1": bool(row.chi1), "chi2": bool(row.chi2)} ##sc
+                             for row in self.config.res_has_chi.itertuples()} ##sc
 
         for res in sequence:
             for chi in ["chi1", "chi2"]:
-                if self.config.res_has_chi.query(f'restype == "{res[:3]}"')[chi].values[0]:
+                if self._has_chi[res[:3]][chi]: ##sc
                     pops = fitted_pops[chi][res]
                     sampled_bin = sampler.choice(len(pops), p=pops)
                     sampled_chi = np.deg2rad(self.config.dihedral_angles[sampled_bin])
@@ -1641,14 +1646,20 @@ class create_pdb_ensemble:
         Protein
             AlphaFold ``Protein`` object with 37-atom representation.
         """
-        all_frames_to_global = torsion_angles_to_frames(aatype, backbone, angles)
-        pred_positions = frames_and_literature_positions_to_atom14_pos(
-            aatype, all_frames_to_global
-        )
-        atom14_pred_positions = r3.vecs_to_tensor(pred_positions)
-        atom37_pred_positions = atom14_to_atom37(
-            atom14_pred_positions, slice_batch(self.pdb_input_features, 0)
-        )
+        if "monomer" not in self._atom37_builders: ##sc compiled once: eager JAX sends every small op to the GPU on its own
+            features = slice_batch(self.pdb_input_features, 0) ##sc
+
+            @jax.jit ##sc
+            def build(aatype, backbone, angles): ##sc
+                all_frames_to_global = torsion_angles_to_frames(aatype, backbone, angles)
+                pred_positions = frames_and_literature_positions_to_atom14_pos(
+                    aatype, all_frames_to_global
+                )
+                atom14_pred_positions = r3.vecs_to_tensor(pred_positions)
+                return atom14_to_atom37(atom14_pred_positions, features) ##sc
+
+            self._atom37_builders["monomer"] = build ##sc
+        atom37_pred_positions = self._atom37_builders["monomer"](aatype, backbone, angles) ##sc
         return self.from_predicted_atoms(
             self.pdb_input_features,
             np.array(atom37_pred_positions),
@@ -1677,13 +1688,17 @@ class create_pdb_ensemble:
         Protein
             AlphaFold ``Protein`` object with 37-atom representation.
         """
-        all_frames_to_global = torsion_angles_to_frames_multimer(aatype, backbone, angles)
-        atom14_pred_positions = frames_and_literature_positions_to_atom14_pos_multimer(
-            aatype, all_frames_to_global
-        )
-        atom37_pred_positions = atom14_to_atom37_multimer(
-            atom14_pred_positions.to_array(), aatype
-        )
+        if "multimer" not in self._atom37_builders: ##sc compiled once: eager JAX sends every small op to the GPU on its own
+            @jax.jit ##sc
+            def build(aatype, backbone, angles): ##sc
+                all_frames_to_global = torsion_angles_to_frames_multimer(aatype, backbone, angles)
+                atom14_pred_positions = frames_and_literature_positions_to_atom14_pos_multimer(
+                    aatype, all_frames_to_global
+                )
+                return atom14_to_atom37_multimer(atom14_pred_positions.to_array(), aatype) ##sc
+
+            self._atom37_builders["multimer"] = build ##sc
+        atom37_pred_positions = self._atom37_builders["multimer"](aatype, backbone, angles) ##sc
         return self.from_predicted_atoms(
             self.pdb_input_features,
             np.array(atom37_pred_positions),
