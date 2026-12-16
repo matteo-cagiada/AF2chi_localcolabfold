@@ -10,7 +10,8 @@
 #                      else 75 80 86 89 90, the T4 to the H100, which takes longer to build)
 set -euo pipefail
 
-HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# (CDPATH= and >/dev/null: with CDPATH set, cd also prints the folder, which would end up in HERE)
+HERE=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null && pwd)
 OUT=${1:-"$HERE/libaf2chi_relax.so"}
 
 NVCC=${NVCC:-}

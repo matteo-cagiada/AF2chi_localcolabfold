@@ -104,7 +104,7 @@ IMAGE="${CLI_IMAGE:-${AF2CHI_IMAGE:-$DEFAULT_IMAGE}}"
 # --- weights cache -----------------------------------------------------------
 CACHE="${CLI_CACHE:-${AF2CHI_CACHE:-$HOME/.cache/colabfold}}"
 mkdir -p "$CACHE"
-CACHE="$(cd "$CACHE" && pwd)"
+CACHE="$(CDPATH= cd -- "$CACHE" >/dev/null && pwd)"  # (CDPATH= and >/dev/null: cd prints the folder when CDPATH is set)
 
 if [ ! -d "$CACHE/colabfold/params" ]; then
     echo "[af2chi] Weights directory: $CACHE"
