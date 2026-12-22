@@ -36,6 +36,8 @@ AF2χ is currently available for Linux. It is built on [ColabFold](https://githu
 
 - **Faster χ-population fitting.** The MaxEnt reweighting of the χ distributions is solved exactly in the two parameters its solution depends on, for all residues at once, instead of with SLSQP over the 36 bin weights. It takes under a second per protein instead of 30–80 s. On 19 stored AF2χ runs (2,315 residue-χ fits) the fitted distributions match the previous fit to a median of 2·10⁻⁷ per bin, and to within 2·10⁻² where the previous optimiser stopped short of the minimum (prolines with χ uncertainty under 2°).
 
+- **Force-field atom names in `traj2af2chi.py`.** The converter now also renames the heavy atoms that CHARMM, GROMOS, OPLS and GROMACS name differently from AF2: Ile `CD` becomes `CD1`, and the C-terminal `OT1`/`OT2` (CHARMM) or `OC1`/`OC2` (GROMACS) become `O`/`OXT`. Before, AF2 lost these atoms from the templates, and with them the Ile χ2 angle and the C-terminal ψ. Rebuild template ensembles made from CHARMM or GROMACS files.
+
 ## ✨ What's new (Sept-Oct 2026 update)
 
 This release adds three things over the first version of AF2χ:
@@ -323,12 +325,13 @@ Main options:
 | `--select` | MDAnalysis selection string (default `protein`) |
 | `--align` | superimpose all frames on the first selected frame (CA atoms) |
 | `--prefix` | first character of the output names (default `x` → `x001.cif`) |
-| `--no-resname-fix` | keep MD residue names as they are |
+| `--no-resname-fix` | keep MD residue and atom names as they are |
 | `--overwrite` | write into a directory that already holds `.cif` files |
 
 ### 🔹 What it handles for you
 
 - **MD residue names.** `HID`, `HIE`, `HIP`, `HSD`, `HSE`, `CYX`, `ASH`, `GLH`, `LYN`, `MSE` and friends are renamed to their standard equivalents in the coordinates, not just in the sequence header — AF2's template parser reads the coordinate residue names, and an unknown one costs you the template. Selenomethionine's `SE` atom becomes `SD`, and capping groups (`ACE`, `NME`, `NMA`, `NH2`) are dropped. Every change is reported once.
+- **MD atom names.** AF2 places a template atom by its name, so a heavy atom with a force-field name is lost, and every torsion that uses it. Ile's `CD` (CHARMM, GROMOS, OPLS) becomes `CD1`, which defines Ile χ2, and the C-terminal `OT1`/`OT2` (CHARMM) and `OC1`/`OC2` (GROMACS) become `O`/`OXT`. Hydrogen names are left alone: AF2 templates have no hydrogens.
 - **Complexes.** Identical chains are collapsed into a single mmCIF entity, different chains get their own, as AF2 expects. If your topology has no chain IDs, the script warns you, since AF2 would otherwise read a multi-chain system as one long chain.
 - **Consistency checks.** It refuses to write into a directory that already contains `.cif` files (AF2χ would use those as templates too), warns if a member has a different sequence from the first one, and warns above 200 templates, where the template search step starts to dominate the runtime.
 

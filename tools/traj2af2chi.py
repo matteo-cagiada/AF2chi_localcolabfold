@@ -74,15 +74,41 @@ RESNAME_ALIASES = {
 # Capping groups: not residues, dropped rather than renamed.
 DROP_RESNAMES = {"ACE", "NME", "NMA", "NH2"}
 
+# Heavy-atom names that differ between force fields and the PDB names of AF2's
+# atom37. AF2 places a template atom by its name alone, so a name it does not
+# expect loses the atom, and every torsion that uses it: CHARMM, GROMOS and
+# OPLS call Ile's delta carbon CD (AF2: CD1, which defines Ile chi2; a CD would
+# even fill the CD slot that Ile does not have), and the C-terminal oxygens
+# are OT1/OT2 in CHARMM and OC1/OC2 in GROMACS (AF2: O and OXT; O defines the
+# last residue's psi). Keys are (residue, atom); "*" is any standard residue.
+# Hydrogens need nothing: AF2 templates have none.
+ATOM_ALIASES = {
+    ("ILE", "CD"): "CD1",
+    ("*", "OT1"): "O", ("*", "OT2"): "OXT",
+    ("*", "OC1"): "O", ("*", "OC2"): "OXT",
+}
+
+
+def _atom_alias(resname: str, atom: str):
+    """The AF2 name for this atom of a standard residue, or None to keep it."""
+    if resname not in RESTYPE_3TO1:
+        return None
+    return ATOM_ALIASES.get((resname, atom)) or ATOM_ALIASES.get(("*", atom))
+
 
 def normalize_pdb_text(text: str):
-    """Rewrite MD residue names to the standard set AF2 understands.
+    """Rewrite MD residue and atom names to the standard set AF2 understands.
 
     Aliased residues are renamed in place and promoted from HETATM to ATOM;
-    selenomethionine's SE atom becomes SD; capping groups are dropped.
+    selenomethionine's SE atom becomes SD; force-field atom names (Ile CD,
+    C-terminal OT1/OT2 and OC1/OC2) become AF2's; capping groups are dropped.
     Returns (new_text, counts).
     """
     out, counts = [], {}
+
+    def count(key):
+        counts[key] = counts.get(key, 0) + 1
+
     for line in text.splitlines(keepends=True):
         if not line.startswith(("ATOM", "HETATM")):
             out.append(line)
@@ -91,24 +117,30 @@ def normalize_pdb_text(text: str):
         resname = line[17:20].strip().upper()
 
         if resname in DROP_RESNAMES:
-            counts[f"{resname} (dropped)"] = counts.get(f"{resname} (dropped)", 0) + 1
+            count(f"{resname} (dropped)")
             continue
 
-        if resname not in RESNAME_ALIASES:
+        target = RESNAME_ALIASES.get(resname, resname)
+        atom = line[12:16].strip()
+        new_atom = _atom_alias(target, atom)
+        if target == resname and new_atom is None:
             out.append(line)
             continue
 
-        target = RESNAME_ALIASES[resname]
-        counts[f"{resname} -> {target}"] = counts.get(f"{resname} -> {target}", 0) + 1
+        record, atom_name = line[:6], line[12:16]
+        if target != resname:
+            count(f"{resname} -> {target}")
+            record = "ATOM  "
+            if resname == "MSE" and atom == "SE":
+                atom_name = " SD "
+                if len(line) > 78:
+                    line = line[:76] + " S" + line[78:]
+        if new_atom is not None:
+            count(f"{target} {atom} -> {new_atom}")
+            atom_name = f" {new_atom:<3s}"  # 1-letter element: name starts in column 14
 
-        atom_name = line[12:16]
-        if resname == "MSE" and atom_name.strip() == "SE":
-            atom_name = " SD "
-            if len(line) > 78:
-                line = line[:76] + " S" + line[78:]
-
-        # record type -> ATOM, atom name, residue name; rest untouched
-        out.append("ATOM  " + line[6:12] + atom_name + line[16] +
+        # record type, atom name, residue name; rest untouched
+        out.append(record + line[6:12] + atom_name + line[16] +
                    f"{target:>3s}" + line[20:])
 
     return "".join(out), counts
@@ -495,8 +527,9 @@ def parse_args():
     misc = p.add_argument_group("Misc")
     misc.add_argument("--no-resname-fix", action="store_true",
                       help="Do not rename MD residue variants (HID, CYX, MSE, ...) "
-                           "to their standard equivalents. AF2 will treat them as "
-                           "unknown residues.")
+                           "and force-field atom names (Ile CD, C-terminal OT1/OT2 "
+                           "and OC1/OC2) to their standard equivalents. AF2 will "
+                           "treat such residues as unknown and lose such atoms.")
     misc.add_argument("-q", "--quiet", action="store_true", help="Only report errors.")
 
     args = p.parse_args()
@@ -547,7 +580,7 @@ def main():
                                           fix_resnames=not args.no_resname_fix)
                 if counts and not reported_renames:
                     for k, v in sorted(counts.items()):
-                        log(f"[INFO] residue fix: {k}  ({v} atoms per structure)")
+                        log(f"[INFO] name fix: {k}  ({v} atoms per structure)")
                     reported_renames = True
             except Exception as e:
                 print(f"  [WARN] failed on {pdb_path.name}: {e}", file=sys.stderr)
