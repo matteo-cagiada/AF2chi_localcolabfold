@@ -1710,9 +1710,11 @@ def run(
             if af2chi: #sc
                 if generate_from_templates:
                     sc_backbone = tmpl_store.features['template_all_atom_positions'] #sc
+                    sc_backbone_names = [info["file"].name for info in tmpl_store.per_template_info] #sc in the order of sc_backbone
                     use_ref_pdb = False #sc
                 else:
                     sc_backbone = results["sc_backbone"] #sc
+                    sc_backbone_names = None #sc
                     use_ref_pdb = True #sc
 
                 sc_angles = results["sc_angles"] #sc
@@ -1766,13 +1768,14 @@ def run(
                     logger.info(f"Skipping ensemble creation for {jobname}")
                 else: #sc
                     if no_reweight: #sc
-                        production_pool=ensemble_creator(query_sequence, sc_backbone, sc_angles, prior_pops_residues, jobname) #sc
+                        production_pool=ensemble_creator(query_sequence, sc_backbone, sc_angles, prior_pops_residues, jobname, backbone_names=sc_backbone_names) #sc
                     else: #sc
-                        production_pool=ensemble_creator(query_sequence, sc_backbone, sc_angles, fitted_pops_residues, jobname) #sc
+                        production_pool=ensemble_creator(query_sequence, sc_backbone, sc_angles, fitted_pops_residues, jobname, backbone_names=sc_backbone_names) #sc
 
-                    acc_rate=len(np.where(production_pool)[0])/len(production_pool)*100 #sc
+                    n_accepted=int(np.sum(production_pool)) #sc
+                    acc_rate=n_accepted/max(len(production_pool),1)*100 #sc
 
-                    logger.info(f"Ensemble creation complete - {n_struct_ensemble}. structures - acceptance rate: {acc_rate}% - total_tentatives: {len(production_pool)}") #sc
+                    logger.info(f"Ensemble creation complete - {n_accepted} structures - acceptance rate: {acc_rate:.1f}% - total_tentatives: {len(production_pool)}") #sc
 
 
             ###############
@@ -1972,7 +1975,8 @@ def apply_af2chi_preset(args, parser):  ##sc
     logger.info(
         f"{cli_name}: af2chi on, templates from {template_path}, msa-mode {args.msa_mode}, "
         f"model-order {args.model_order}, generate-from-templates {args.generate_from_templates}, "
-        f"ensemble size {args.n_struct_ensemble}"
+        f"ensemble size "
+        + ("one per template, in order" if args.n_struct_ensemble == -1 else f"{args.n_struct_ensemble}")
     )
     return args
 
@@ -2487,7 +2491,9 @@ def main():
         "--n-struct-ensemble", ##sc
         default=100,
         type=int,
-        help="number of structures to generate in the af2chi ensemble"
+        help="number of structures to generate in the af2chi ensemble (100 is default). With a template ensemble "
+        "each structure is built on a template drawn at random; -1 instead builds one structure per template, "
+        "in file-name order (needs --af2chi-ensemble or --generate-from-templates)."
     )
     af2chi_group.add_argument(
         "--custom-prior", ##sc
@@ -2571,6 +2577,14 @@ def main():
     logger.info(f"Running colabfold {version}")
 
     args = apply_af2chi_preset(args, parser) ##sc
+
+    if args.af2chi and not args.no_ensemble: ##sc
+        if args.n_struct_ensemble == -1 and not args.generate_from_templates: ##sc
+            raise ValueError("--n-struct-ensemble -1 builds one structure per input backbone, so it needs a template " ##sc
+                             "ensemble: use it with --af2chi-ensemble or --generate-from-templates.") ##sc
+        if args.n_struct_ensemble < 1 and args.n_struct_ensemble != -1: ##sc
+            raise ValueError(f"--n-struct-ensemble must be a number of structures (1 or more), or -1 for one per " ##sc
+                             f"input backbone in input order; got {args.n_struct_ensemble}.") ##sc
 
     data_dir = Path(args.data or default_data_dir)
 

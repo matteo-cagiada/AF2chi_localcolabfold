@@ -1167,7 +1167,8 @@ class create_pdb_ensemble:
     For each ensemble member the method:
 
     1. Randomly selects a backbone from the pool (if multiple templates are
-       available).
+       available), or, with ``config.n_struct_ensemble == -1``, takes the
+       backbones one by one in input order.
     2. Samples chi1/chi2 angles from the fitted population distributions.
     3. Builds atomic coordinates via AlphaFold's frame-based reconstruction.
     4. Runs Amber relaxation.
@@ -1229,8 +1230,22 @@ class create_pdb_ensemble:
         angles: jnp.ndarray,
         fitted_pops: dict,
         jobname: str,
+        backbone_names: list = None,
     ) -> list:
         """Generate the ensemble and write relaxed PDB files to disk.
+
+        With ``config.n_struct_ensemble`` set to a number N, each attempt draws
+        a backbone at random from the input backbones, until N structures pass.
+        With ``config.n_struct_ensemble == -1`` the input backbones are used in
+        order instead, one structure each: structure *i* is built on backbone
+        *i* (``..._sidechain_ensemble_relaxed_{i}.pdb``). A rejected attempt is
+        repeated on the same backbone with new side-chain samples, up to
+        ``ATTEMPTS_PER_BACKBONE`` times; a backbone that never passes is left
+        out and named in the log.
+
+        When the backbones come from a template ensemble (``use_ref`` False),
+        ``<jobname>_sidechain_ensemble_backbones.tsv`` next to the ensemble
+        folder records the backbone each structure was built on.
 
         Parameters
         ----------
@@ -1246,6 +1261,10 @@ class create_pdb_ensemble:
             :class:`af2sidechain_pops`.
         jobname:
             Base name used to construct output PDB file names.
+        backbone_names:
+            Names of the input backbones (the template files), in the order of
+            *backbone*, for the record; ``backbone_0``, ``backbone_1``, ... when
+            *None*.
 
         Returns
         -------
@@ -1253,6 +1272,17 @@ class create_pdb_ensemble:
             One entry per attempted structure; *True* means accepted.
         """
         r3_bb_list, aatype_list = self.backbone_r3_creation(backbone, self.is_complex)
+        n_bb = len(r3_bb_list) ##sc
+        if backbone_names is None or len(backbone_names) != n_bb: ##sc
+            backbone_names = [f"backbone_{i}" for i in range(n_bb)] ##sc
+
+        # a template that failed to parse is left all zeros: nothing to build on ##sc
+        empty = self._empty_backbones(backbone, n_bb) ##sc
+        usable = [i for i in range(n_bb) if i not in empty] ##sc
+        for b in sorted(empty): ##sc
+            logger.warning(f"Ensemble: backbone {b} ({backbone_names[b]}) has no coordinates (did it fail to parse?), left out") ##sc
+        if not usable: ##sc
+            raise RuntimeError("Ensemble: none of the input backbones has coordinates") ##sc
 
         if not os.path.exists(self.result_dir):
             os.makedirs(self.result_dir)
@@ -1260,45 +1290,65 @@ class create_pdb_ensemble:
         angles = angles[-1, ...]
         ensemble = 0
         production_pool = []
-        max_size_try = 3 * self.config.n_struct_ensemble
+        in_order = self.config.n_struct_ensemble == -1 ##sc one structure per input backbone, in order
+        n_target = len(usable) if in_order else self.config.n_struct_ensemble ##sc
+        max_size_try = 3 * n_target
+        records = [] ##sc (structure index or None, backbone index, attempts), for the backbone record
 
-        logger.info(f"Generating ensemble of {self.config.n_struct_ensemble} structures for {jobname}") ##sc
+        logger.info(f"Generating ensemble of {n_target} structures for {jobname}" ##sc
+                    + (", one per input backbone, in input order" if in_order else "")) ##sc
         if self.use_ref: ##sc
             logger.info("Backbone source: single template backbone (AF2 prediction, RMSD measured against the input template)") ##sc
+        elif in_order: ##sc
+            logger.info(f"Backbone source: template ensemble ({len(usable)} backbones, used in order, " ##sc
+                        f"up to {self.ATTEMPTS_PER_BACKBONE} attempts each)") ##sc
         else: ##sc
-            logger.info(f"Backbone source: template ensemble ({len(r3_bb_list)} backbones, sampled uniformly)") ##sc
+            logger.info(f"Backbone source: template ensemble ({len(usable)} backbones, sampled uniformly)") ##sc
         logger.info(f"Clash threshold: {self.clash_threshold}") ##sc
 
-        n_target = self.config.n_struct_ensemble ##sc
-        half = (n_target + 1) // 2 ##sc
         t_start = time.perf_counter() ##sc
-        while ensemble < self.config.n_struct_ensemble:
-            if len(r3_bb_list) > 1:
-                rng = self.sampler.integers(0, len(r3_bb_list), endpoint=False)
-                r3_bb = r3_bb_list[rng]
-                aatype = aatype_list[rng]
-            else:
-                r3_bb = r3_bb_list[0]
-                aatype = aatype_list[0]
+        if in_order: ##sc
+            for b in range(n_bb): ##sc
+                if b in empty: ##sc
+                    records.append((None, b, 0)) ##sc
+                    continue ##sc
+                for attempt in range(1, self.ATTEMPTS_PER_BACKBONE + 1): ##sc
+                    production_pool.append( ##sc
+                        self.ensemble_creation_iteration( ##sc
+                            sequence, aatype_list[b], r3_bb_list[b], angles, fitted_pops, jobname, b, self.use_ref, self.clash_threshold ##sc
+                        ) ##sc
+                    ) ##sc
+                    if production_pool[-1]: ##sc
+                        break ##sc
+                if production_pool[-1]: ##sc
+                    ensemble += 1 ##sc
+                    records.append((b, b, attempt)) ##sc
+                    self._log_progress(ensemble, n_target, len(production_pool), t_start) ##sc
+                else: ##sc
+                    records.append((None, b, attempt)) ##sc
+                    logger.warning(f"Ensemble: backbone {b} ({backbone_names[b]}) rejected {attempt} times, left out") ##sc
+        else: ##sc
+            attempts = 0 ##sc since the last accepted structure
+            while ensemble < n_target:
+                if len(usable) > 1: ##sc
+                    b = usable[self.sampler.integers(0, len(usable), endpoint=False)] ##sc
+                else: ##sc
+                    b = usable[0] ##sc
 
-            production_pool.append(
-                self.ensemble_creation_iteration(
-                    sequence, aatype, r3_bb, angles, fitted_pops, jobname, ensemble, self.use_ref,self.clash_threshold
+                production_pool.append(
+                    self.ensemble_creation_iteration(
+                        sequence, aatype_list[b], r3_bb_list[b], angles, fitted_pops, jobname, ensemble, self.use_ref,self.clash_threshold ##sc
+                    )
                 )
-            )
-            if production_pool[-1]:
-                ensemble += 1
-                # progress in the log: the first structure, half of them, and the end ##sc
-                elapsed = time.perf_counter() - t_start ##sc
-                if ensemble == 1 and n_target > 1: ##sc
-                    logger.info(f"Ensemble: first structure accepted after {len(production_pool)} attempt(s), {elapsed:.1f} s; " ##sc
-                                f"at this rate {_duration(elapsed * n_target)} for {n_target}, high as the first includes start-up") ##sc
-                elif ensemble == half and ensemble < n_target: ##sc
-                    logger.info(f"Ensemble: {ensemble}/{n_target} structures after {len(production_pool)} attempts, " ##sc
-                                f"{_duration(elapsed)}; about {_duration(elapsed / ensemble * (n_target - ensemble))} to go") ##sc
-            if len(production_pool) > max_size_try:
-                logger.warning(f"Ensemble: stopped at the limit of {max_size_try} attempts with {ensemble}/{n_target} structures") ##sc
-                break
+                attempts += 1 ##sc
+                if production_pool[-1]:
+                    records.append((ensemble, b, attempts)) ##sc
+                    attempts = 0 ##sc
+                    ensemble += 1
+                    self._log_progress(ensemble, n_target, len(production_pool), t_start) ##sc
+                if len(production_pool) > max_size_try:
+                    logger.warning(f"Ensemble: stopped at the limit of {max_size_try} attempts with {ensemble}/{n_target} structures") ##sc
+                    break
 
         total = time.perf_counter() - t_start ##sc
         n_try = max(len(production_pool), 1) ##sc
@@ -1306,7 +1356,56 @@ class create_pdb_ensemble:
         logger.info(f"Ensemble: {ensemble}/{n_target} structures in {_duration(total)}, {len(production_pool)} attempts; " ##sc
                     f"per attempt {total / n_try:.2f} s: relax {tm['relax']:.2f} s, building {tm['build']:.2f} s, " ##sc
                     f"clash checks {tm['clash']:.2f} s, RMSD {tm['rmsd']:.2f} s") ##sc
+        if not self.use_ref: ##sc
+            self._write_backbone_record(jobname, records, backbone_names) ##sc
         return production_pool
+
+    # A backbone that fails this many times in a row is left out of an in-order ##sc
+    # ensemble (n_struct_ensemble == -1): the same 3 attempts per structure that ##sc
+    # cap a random-order ensemble at 3 x n_struct_ensemble attempts. ##sc
+    ATTEMPTS_PER_BACKBONE = 3 ##sc
+
+    @staticmethod
+    def _empty_backbones(backbone, n_bb: int) -> set: ##sc
+        """Indices of template backbones with no coordinates at all.
+
+        TemplateStore leaves a template that fails to parse as zeros. Only
+        Cartesian template positions ``(T, N, atoms, 3)`` can be empty; AF2's
+        own backbone frames never are.
+        """
+        bb = np.asarray(backbone)
+        if bb.ndim != 4 or bb.shape[-1] != 3 or bb.shape[0] != n_bb:
+            return set()
+        return {i for i in range(n_bb) if not np.any(bb[i])}
+
+    @staticmethod
+    def _log_progress(ensemble: int, n_target: int, n_attempts: int, t_start: float): ##sc
+        """Progress in the log: the first structure, half of them (the end is logged by the caller)."""
+        half = (n_target + 1) // 2
+        elapsed = time.perf_counter() - t_start
+        if ensemble == 1 and n_target > 1:
+            logger.info(f"Ensemble: first structure accepted after {n_attempts} attempt(s), {elapsed:.1f} s; "
+                        f"at this rate {_duration(elapsed * n_target)} for {n_target}, high as the first includes start-up")
+        elif ensemble == half and ensemble < n_target:
+            logger.info(f"Ensemble: {ensemble}/{n_target} structures after {n_attempts} attempts, "
+                        f"{_duration(elapsed)}; about {_duration(elapsed / ensemble * (n_target - ensemble))} to go")
+
+    def _write_backbone_record(self, jobname: str, records: list, backbone_names: list): ##sc
+        """Write which input backbone each structure was built on.
+
+        One row per structure, in the order they were made; in an in-order
+        ensemble one row per input backbone, with ``none`` for a backbone left
+        out. ``backbone`` is the 0-based index in input (file-name) order,
+        ``attempts`` the attempts this structure took (for a left-out backbone,
+        the attempts that failed).
+        """
+        path = self.result_dir.parent.joinpath(f"{jobname}_sidechain_ensemble_backbones.tsv")
+        lines = ["structure\tbackbone\ttemplate\tattempts"]
+        for index, b, attempts in records:
+            structure = "none" if index is None else f"{jobname}_sidechain_ensemble_relaxed_{index}.pdb"
+            lines.append(f"{structure}\t{b}\t{backbone_names[b]}\t{attempts}")
+        path.write_text("\n".join(lines) + "\n")
+        logger.info(f"Ensemble: backbone of each structure written to {path}")
 
     # ------------------------------------------------------------------
     # Backbone → rigid-body frames

@@ -36,6 +36,8 @@ AF2χ is currently available for Linux. It is built on [ColabFold](https://githu
 
 - **Faster χ-population fitting.** The MaxEnt reweighting of the χ distributions is solved exactly in the two parameters its solution depends on, for all residues at once, instead of with SLSQP over the 36 bin weights. It takes under a second per protein instead of 30–80 s. On 19 stored AF2χ runs (2,315 residue-χ fits) the fitted distributions match the previous fit to a median of 2·10⁻⁷ per bin, and to within 2·10⁻² where the previous optimiser stopped short of the minimum (prolines with χ uncertainty under 2°).
 
+- **One structure per template, in order (`--n-struct-ensemble -1`).** With a template ensemble, AF2χ can now build its ensemble on the templates one by one, in file-name order, instead of drawing them at random: structure *i* is built on template *i*. A file `{fasta_name}_sidechain_ensemble_backbones.tsv` now records the template each structure was built on, in both modes. See [One structure per template](#-one-structure-per-template-in-order).
+
 - **Force-field atom names in `traj2af2chi.py`.** The converter now also renames the heavy atoms that CHARMM, GROMOS, OPLS and GROMACS name differently from AF2: Ile `CD` becomes `CD1`, and the C-terminal `OT1`/`OT2` (CHARMM) or `OC1`/`OC2` (GROMACS) become `O`/`OXT`. Before, AF2 lost these atoms from the templates, and with them the Ile χ2 angle and the C-terminal ψ. Rebuild template ensembles made from CHARMM or GROMACS files.
 
 ## ✨ What's new (Sept-Oct 2026 update)
@@ -169,7 +171,10 @@ AF2chi:
                         run af2sidechains with specified struct-weight (0.85 is default)
                         (default: 0.85)
   --n-struct-ensemble N_STRUCT_ENSEMBLE
-                        number of structures to generate in the af2chi ensemble (default: 100)
+                        number of structures to generate in the af2chi ensemble (100 is default).
+                        With a template ensemble each structure is built on a template drawn at
+                        random; -1 instead builds one structure per template, in file-name order
+                        (needs --af2chi-ensemble or --generate-from-templates). (default: 100)
   --custom-prior CUSTOM_PRIOR
                         path to custom distribution to use as prior in af2sidechains
                         (default: None)
@@ -233,6 +238,28 @@ colabfold_batch --af2chi --templates --custom-template-path ../templates/ \
   --msa-mode single_sequence --model-order 1,2 --generate-from-templates \
   --n-struct-ensemble 100 <input_fasta> <output_folder>
 ```
+
+#### 🔹 One structure per template, in order
+
+By default each structure of the ensemble is built on a template drawn at random from the folder, so a template can be used several times or not at all. To build exactly one structure on each template instead, in order, pass `--n-struct-ensemble -1`:
+
+```bash
+colabfold_batch --af2chi-ensemble ../templates/ --n-struct-ensemble -1 \
+  <input_fasta> <output_folder>
+```
+
+With 50 templates this gives 50 structures: `{fasta_name}_sidechain_ensemble_relaxed_0.pdb` is built on the first template in file-name order, `..._1.pdb` on the second, and so on. For a folder made by `tools/traj2af2chi.py`, file-name order is the frame order (`x001.cif` → `relaxed_0`). If a structure is rejected by the clash or RMSD filters, AF2χ draws new side chains on the same template, up to 3 attempts; a template that fails all 3 is left out, with a warning in the log, and its number is missing from the file names. `-1` needs a template ensemble, so it works only with `--af2chi-ensemble` or `--generate-from-templates`.
+
+In both modes, `{fasta_name}_sidechain_ensemble_backbones.tsv`, next to the `sidechain_ensemble` folder, records which template each structure was built on:
+
+```
+structure	backbone	template	attempts
+1ubq_sidechain_ensemble_relaxed_0.pdb	0	x001.cif	1
+1ubq_sidechain_ensemble_relaxed_1.pdb	1	x002.cif	2
+none	2	x003.cif	3
+```
+
+`backbone` is the template's 0-based position in file-name order and `attempts` the number of attempts the structure took. With `-1` there is one row per template, and `none` marks a template that was left out.
 
 ### 🔧 Customising a preset
 
@@ -388,6 +415,8 @@ Example of {fasta_name}_rank_001_sc_distributions_fitted.json
 
 - The structural ensemble, saved as PDB files in the subfolder `sidechain_ensemble`. The standard ensemble size is 100 structures.
 
+- When the ensemble is built on a template ensemble (`--af2chi-ensemble` or `--generate-from-templates`), the template each structure was built on, in `{fasta_name}_sidechain_ensemble_backbones.tsv` (see [One structure per template](#-one-structure-per-template-in-order)).
+
 Additional AF2χ options available during inference may modify or remove some of these outputs, in particular:
 
 - `--no-ensemble` and `--no-save-distributions` will remove both the final ensemble and the JSON file from the output.
@@ -403,10 +432,10 @@ INFO Generating ensemble of 100 structures for 1ubq
 INFO Backbone source: template ensemble (37 backbones, sampled uniformly)
 INFO Clash threshold: 0.8
 ...
-INFO Ensemble creation complete - 100. structures - acceptance rate: 68.5% - total_tentatives: 146
+INFO Ensemble creation complete - 100 structures - acceptance rate: 68.5% - total_tentatives: 146
 ```
 
-A low acceptance rate means many sampled structures were rejected by the clash or RMSD filters. Lowering `--clash-threshold` (towards `0.65`) relaxes the clash criterion; note that generation stops after `3 × --n-struct-ensemble` attempts, so a very low acceptance rate can produce a smaller ensemble than requested.
+A low acceptance rate means many sampled structures were rejected by the clash or RMSD filters. Lowering `--clash-threshold` (towards `0.65`) relaxes the clash criterion; note that generation stops after `3 × --n-struct-ensemble` attempts, so a very low acceptance rate can produce a smaller ensemble than requested. With `--n-struct-ensemble -1` the limit is 3 attempts per template, and the log names each template left out.
 
 ---
 
@@ -646,7 +675,7 @@ export CUDA_VISIBLE_DEVICES=N  # Replace N with the GPU index (e.g., 0, 1, etc.)
 
 #### ❌ Issue: The ensemble is smaller than `--n-struct-ensemble`
 
-✅ **Fix:** Generation stops after `3 × --n-struct-ensemble` attempts. Check the acceptance rate in `log.txt`: if it is low, relax the clash criterion with a lower `--clash-threshold` (e.g. `0.7`), or check that the input template is not strained.
+✅ **Fix:** Generation stops after `3 × --n-struct-ensemble` attempts (with `-1`, after 3 attempts on each template). Check the acceptance rate in `log.txt`: if it is low, relax the clash criterion with a lower `--clash-threshold` (e.g. `0.7`), or check that the input template is not strained.
 
 #### ❌ Issue: `--af2chi-ensemble` loads fewer backbones than expected
 
