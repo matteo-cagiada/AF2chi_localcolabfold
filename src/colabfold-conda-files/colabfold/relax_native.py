@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import re
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -25,6 +26,7 @@ import numpy as np
 LIBRARY_NAME = "libaf2chi_relax.so"
 KCAL = 4.184  # kJ per kcal
 TIMING_KEYS = ("read", "clean", "system", "gpu_setup", "minimize", "violations", "write", "total")
+LIBRARY_VERSION = 3  # the af2chi-relax version this file goes with (3: a non-finite energy fails instead of looping)
 
 _lib = None
 _load_error: Optional[str] = None
@@ -98,6 +100,12 @@ def available() -> Tuple[bool, str]:
     if n == 0:
         return False, "no CUDA device visible"
     return True, f"{lib.af2chi_relax_version().decode()} at {library_path()}, {n} GPU(s)"
+
+
+def library_version() -> int:
+    """The loaded library's af2chi-relax version number (af2chi_relax_version), 0 when it cannot be read."""
+    m = re.match(r"af2chi-relax (\d+)", _load().af2chi_relax_version().decode())
+    return int(m.group(1)) if m else 0
 
 
 def last_timings() -> Optional[dict]:

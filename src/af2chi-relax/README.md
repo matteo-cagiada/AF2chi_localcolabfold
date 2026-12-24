@@ -54,6 +54,10 @@ python src/af2chi-relax/tests/test_native_relax.py --pdb fold_unrelaxed_rank_001
 localcolabfold/colabfold-conda/bin/python src/af2chi-relax/tests/test_native_relax.py --with-jax
 ```
 
+From af2chi-relax 3 a relax whose energy is not finite after minimizing fails ("the energy is not finite"), and
+AF2χ rejects that attempt; before, it could loop forever (see [Vendored code](#vendored-code-omm_relax)). AF2χ warns
+when it loads an older library.
+
 From af2chi-relax 2 the library times its stages (`af2chi_relax_timings`, `relax_native.last_timings()`): reading,
 cleaning and hydrogens (every pass), force field and restraints, GPU set-up (buffers, CUDA graph, first evaluation),
 minimizing, the violation check, writing.
@@ -77,13 +81,19 @@ python check_pipeline_copy.py
   `amber99sb.inc`, `af2_violations.inc`, `lbfgs/`. Upstream's README is kept as `UPSTREAM_README.md`.
 - **Licences:** colabfold-cuda's code is Beerware (`omm_relax/LICENSE`). `lbfgs/` is liblbfgs, under the MIT-style
   notice in its own files.
-- **The one change:** in `relax.h`, `fail()` throws `std::runtime_error` when `OMM_RELAX_THROW` is defined, instead of
-  `exit(1)`, so an error raises in Python rather than ending the process.
+- **Changes to the copy:**
+  - In `relax.h`, `fail()` throws `std::runtime_error` when `OMM_RELAX_THROW` is defined, instead of `exit(1)`, so an
+    error raises in Python rather than ending the process.
+  - In `lbfgs_gpu.cuh` and `lbfgs/lbfgs.cpp` (marked `AF2chi:`), an energy or gradient that is not finite stops the
+    minimizer instead of passing its tests. Every comparison with NaN is false, so before this a NaN energy made the
+    L-BFGS loop run forever. The line search treats such a trial as a step too long and halves it. The GPU minimizer
+    returns at once if the starting point has no finite energy or gradient, and goes back to the last valid point if a
+    new search direction is not finite. colabfold-cuda fixed the same loop later, in its own way (`50820ec`).
 
 To update the copy:
 
 1. Copy the files again.
-2. Re-apply the `fail()` change.
+2. Re-apply the `fail()` change, and the non-finite checks unless upstream's minimizer now stops on a NaN energy.
 3. Run `tests/check_pipeline_copy.py`. If `relaxProtein` changed, bring `af2chi_relax.cu`'s `relaxWithChi` in step.
 4. Run the restraint checks.
 

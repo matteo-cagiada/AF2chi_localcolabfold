@@ -69,6 +69,7 @@ licence.
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
+#include <cmath>   /* AF2chi: std::isfinite */
 
 #include "lbfgs.h"   /* (omm/relax: quotes, so it builds without an include path - the one change to the vendored file) */
 
@@ -831,7 +832,7 @@ static int line_search_backtracking(
 
         ++count;
 
-        if (*f > finit + *stp * dgtest) {
+        if (!std::isfinite(*f) || *f > finit + *stp * dgtest) {   /* AF2chi: NaN is a step too far */
             width = dec;
         } else {
             /* The sufficient decrease condition (Armijo condition). */

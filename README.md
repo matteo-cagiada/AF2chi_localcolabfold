@@ -40,6 +40,8 @@ AF2χ is currently available for Linux. It is built on [ColabFold](https://githu
 
 - **Force-field atom names in `traj2af2chi.py`.** The converter now also renames the heavy atoms that CHARMM, GROMOS, OPLS and GROMACS name differently from AF2: Ile `CD` becomes `CD1`, and the C-terminal `OT1`/`OT2` (CHARMM) or `OC1`/`OC2` (GROMACS) become `O`/`OXT`. Before, AF2 lost these atoms from the templates, and with them the Ile χ2 angle and the C-terminal ψ. Rebuild template ensembles made from CHARMM or GROMACS files.
 
+- **Fix: the GPU relax could hang. Pull and run the patcher again.** If the energy became NaN while an ensemble member was relaxed, the native relax's minimizer never stopped: AF2χ hung at 100 % CPU with no message. The minimizer now halves a step that gives a NaN, and otherwise stops at the last valid point. A relax that still ends with an invalid energy fails, and AF2χ rejects that attempt and goes on, with a warning in the log. Ten failed relaxes in a row stop the run. The fix is in the compiled library (`libaf2chi_relax.so`), so `git pull` alone is not enough: run `./patcher_colabfold_linux.sh` again to rebuild it, with `nvcc` available and without `AF2CHI_SKIP_NATIVE_RELAX=1`, at a time when no AF2χ run is using the installation. If AF2χ loads an older library, the log warns `... is older than this AF2chi expects`.
+
 ## ✨ What's new (Sept-Oct 2026 update)
 
 This release adds three things over the first version of AF2χ:

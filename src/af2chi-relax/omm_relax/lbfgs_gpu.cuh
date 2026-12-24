@@ -221,6 +221,7 @@ struct GpuLbfgs {
         double dg; double fx = runTrial(0.0, dg); evaluations++;
         lbStart<<<L.nb, LBT, 0, E.st>>>(L); RCK(cudaStreamSynchronize(E.st)); RCK(cudaGetLastError());
         double xnorm = std::sqrt(hsum(H->start[0])), gnorm = std::sqrt(hsum(H->start[1]));
+        if (!std::isfinite(fx) || !std::isfinite(gnorm)) return LBFGSERR_ROUNDING_ERROR;   // AF2chi: no energy to minimize
         if (xnorm < 1.0) xnorm = 1.0;
         if (gnorm / xnorm <= epsilon) return LBFGS_ALREADY_MINIMIZED;   // (each return with st idle)
         lbScaleNeg<<<L.nb, LBT, 0, E.st>>>(L, 1.0 / gnorm);   // (d = -g / |g|, so g.d = -|g|)
@@ -234,7 +235,7 @@ struct GpuLbfgs {
                 if (first) { fx = f1; dg = dg1; first = false; } else { fx = runTrial(step, dg); evaluations++; }
                 count++;
                 double width;
-                if (fx > finit + step * dgtest) width = 0.5;
+                if (!std::isfinite(fx) || !std::isfinite(dg) || fx > finit + step * dgtest) width = 0.5;   // AF2chi: NaN is a step too far
                 else if (dg < wolfe * dginit) width = 2.1;
                 else if (dg > -wolfe * dginit) width = 0.5;
                 else { ls = count; break; }
@@ -247,6 +248,7 @@ struct GpuLbfgs {
             // the norms, and (ahead of liblbfgs's tests - taken back if one stops it) the next direction and its first trial
             const int bound = LBM <= k ? LBM : k;
             f1 = runUpdateTrial(end, bound, xnorm, gnorm, dginit, dg1); first = true;
+            if (!std::isfinite(gnorm) || !std::isfinite(dginit)) { revert(); return LBFGSERR_ROUNDING_ERROR; }   // AF2chi: no direction
             if (xnorm < 1.0) xnorm = 1.0;
             if (gnorm / xnorm <= epsilon) { revert(); return LBFGS_SUCCESS; }
             if (maxIterations != 0 && maxIterations < k + 1) { revert(); return LBFGSERR_MAXIMUMITERATION; }

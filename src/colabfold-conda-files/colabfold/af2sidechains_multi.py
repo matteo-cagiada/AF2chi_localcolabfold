@@ -358,6 +358,10 @@ def resolve_relax_backend(requested: str = "auto") -> str:
         if ok:
             chosen = "native"
             logger.info(f"Relax backend: native GPU relax ({why})")
+            if relax_native.library_version() < relax_native.LIBRARY_VERSION:
+                logger.warning(f"{relax_native.library_path()} is older than this AF2chi expects (af2chi-relax "
+                               f"{relax_native.LIBRARY_VERSION}) and can hang if an energy becomes NaN: "
+                               "run patcher_colabfold_linux.sh again to rebuild it")
         elif requested == "native":
             raise RuntimeError(f"relax backend 'native' requested but unavailable: {why}")
         else:
@@ -1219,6 +1223,7 @@ class create_pdb_ensemble:
         self.use_ref = use_ref
         self.clash_threshold = clash_threshold
         self.relax_attempts = 0  # seeds the native relax's hydrogen placement, one seed per attempt
+        self.relax_failures_in_a_row = 0  ##sc native relax errors since the last relax that worked
         self.timings = {"build": 0.0, "clash": 0.0, "relax": 0.0, "rmsd": 0.0}  ##sc seconds over all attempts
         self._has_chi = None  ##sc {restype: {"chi1": bool, "chi2": bool}}, read from config.res_has_chi once
         self._atom37_builders = {}  ##sc the jitted frames + torsions -> atom37 positions (monomer, multimer), compiled at first use
@@ -1364,6 +1369,11 @@ class create_pdb_ensemble:
     # ensemble (n_struct_ensemble == -1): the same 3 attempts per structure that ##sc
     # cap a random-order ensemble at 3 x n_struct_ensemble attempts. ##sc
     ATTEMPTS_PER_BACKBONE = 3 ##sc
+
+    # A native relax that fails is a rejected attempt; this many failures in a ##sc
+    # row stop the run instead, since the cause is then not one structure (a GPU ##sc
+    # error, an input the relax cannot take). ##sc
+    MAX_RELAX_FAILURES_IN_A_ROW = 10 ##sc
 
     @staticmethod
     def _empty_backbones(backbone, n_bb: int) -> set: ##sc
@@ -1630,16 +1640,27 @@ class create_pdb_ensemble:
         clashes_unrelaxed = count_clashes(unrelaxed_path,clash_overlap_threhold) ##sc
         t2 = time.perf_counter() ##sc
 
-        relaxed_pdb_lines = relax_sidechains(
-            pdb_lines=pdb_lines,
-            sampled_angles=sampled_angles,
-            config=self.config,
-            use_gpu=getattr(self.config, "use_gpu_relax", True),
-            max_iterations=0,
-            stiffness=self.stiffness,
-            seed=self.relax_attempts,
-        )
-        self.relax_attempts += 1
+        try: ##sc
+            relaxed_pdb_lines = relax_sidechains(
+                pdb_lines=pdb_lines,
+                sampled_angles=sampled_angles,
+                config=self.config,
+                use_gpu=getattr(self.config, "use_gpu_relax", True),
+                max_iterations=0,
+                stiffness=self.stiffness,
+                seed=self.relax_attempts,
+            )
+        except relax_native.NativeRelaxError as e: ##sc a rejected attempt, not the end of the run
+            os.remove(unrelaxed_path) ##sc
+            self.relax_failures_in_a_row += 1 ##sc
+            if self.relax_failures_in_a_row >= self.MAX_RELAX_FAILURES_IN_A_ROW: ##sc
+                raise relax_native.NativeRelaxError( ##sc
+                    f"the relax failed on {self.relax_failures_in_a_row} attempts in a row, last on {unrelaxed_path.name}: {e}") from e ##sc
+            logger.warning(f"Ensemble: relax failed on {unrelaxed_path.name}, attempt rejected: {e}") ##sc
+            return False ##sc
+        finally: ##sc
+            self.relax_attempts += 1
+        self.relax_failures_in_a_row = 0 ##sc
         Path(relaxed_path).write_text(relaxed_pdb_lines)
         t3 = time.perf_counter() ##sc
 

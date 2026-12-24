@@ -14,7 +14,7 @@
 #include <chrono>
 #include <cstring>
 
-#define AF2CHI_RELAX_VERSION "af2chi-relax 2 (colabfold-cuda omm/relax 704870d)"
+#define AF2CHI_RELAX_VERSION "af2chi-relax 3 (colabfold-cuda omm/relax 704870d)"   // (3: stops when the energy is not finite)
 
 namespace af2chi {
 using namespace omm_relax;
@@ -23,8 +23,9 @@ using namespace omm_relax;
 struct StageTimes { double read = 0, clean = 0, system = 0, gpuSetup = 0, minimize = 0, violations = 0, write = 0, total = 0; };
 inline double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
-// omm_relax::relaxProtein (omm_relax/pipeline.h) with one addition, marked below: each pass's System gets the chi
-// restraints before it goes to the GPU. Keep the rest in step with pipeline.h when the vendored copy is updated.
+// omm_relax::relaxProtein (omm_relax/pipeline.h) with two additions, marked below: each pass's System gets the chi
+// restraints before it goes to the GPU, and a pass that ends with a non-finite energy fails. Keep the rest in step
+// with pipeline.h when the vendored copy is updated (tests/check_pipeline_copy.py).
 // (AF2chi also adds the stage timers, T)
 inline RelaxResult relaxWithChi(const Structure& prediction, const RelaxOptions& opt, const ChiTargets& targets, double kChi, int& restraints, StageTimes& T) {
     for (const auto& ch : prediction.chains) for (const Residue& R : ch) if (R.atoms.empty()) fail("residue " + R.name + " " + R.id + " has no atoms: AlphaFold's relax takes only well-defined residues");
@@ -49,6 +50,7 @@ inline RelaxResult relaxWithChi(const Structure& prediction, const RelaxOptions&
         T.gpuSetup += now() - t; t = now();
         MinimizeStats st; minimize(S, G, x, tol, opt.maxIterations, st); out.evaluations += st.evaluations;
         out.efinal = G.evaluate(x.data(), f.data()) / 4.184;
+        if (!std::isfinite(out.efinal)) fail("the energy is not finite after minimizing (pass " + std::to_string(iter + 1) + ")");   // AF2chi: else NaN coordinates come back as a success
         T.minimize += now() - t; t = now();
         double r2 = 0; for (int i = 0; i < 3 * S.n; i++) r2 += (x[i] - S.x[i]) * (x[i] - S.x[i]); out.rmsd = std::sqrt(r2 / S.n) * 10;
         Structure minimized = clean; { int k = 0; for (auto& ch : minimized.chains) for (auto& R : ch) for (auto& a : R.atoms) { for (int m = 0; m < 3; m++) a.x[m] = x[3 * k + m]; k++; } }
