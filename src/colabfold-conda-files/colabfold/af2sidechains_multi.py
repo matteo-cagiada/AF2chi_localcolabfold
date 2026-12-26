@@ -1165,6 +1165,24 @@ def _duration(seconds: float) -> str: ##sc
     return f"{s // 3600} h {s % 3600 // 60:02d} min" ##sc
 
 
+def move_c_off_z(ca_xyz, c_xyz): ##sc
+    """Returns c_xyz with the C of every residue whose CA-C bond lies exactly along z moved 0.001 A along x, and
+    how many were moved.
+
+    quat_affine.make_canonical_transform divides by the length of the bond's x-y projection. When it is 0, the
+    residue's frame is not a rotation, and the residue is built with all its atoms on a line through its CA:
+    the relax then hangs (last residue of a chain), gives NaN (Trp, Asp, Glu) or returns the residue mirrored.
+    With coordinates in steps of 0.01 A, as in xtc files, it happens to about one residue in 140,000.
+    Moving C by 0.001 A turns that residue's frame by about 0.04 degrees; every other residue is unchanged.
+    """
+    along_z = (np.abs((c_xyz - ca_xyz)[..., :2]) < 1e-4).all(-1)
+    if not along_z.any():
+        return c_xyz, 0
+    c_xyz = np.array(c_xyz, copy=True)
+    c_xyz[along_z, 0] += 1e-3
+    return c_xyz, int(along_z.sum())
+
+
 class create_pdb_ensemble:
     """Generate a relaxed PDB ensemble by sampling sidechain conformers.
 
@@ -1500,6 +1518,10 @@ class create_pdb_ensemble:
             c_xyz  = backbone[:, :, 2, :]  # (T, N, 3)
 
             num_templates, n_res = backbone.shape[:2]
+
+            c_xyz, moved = move_c_off_z(ca_xyz, c_xyz) ##sc
+            if moved: ##sc
+                logger.info(f"CA-C bond along z in {moved} residue(s): C moved by 0.001 A for its frame") ##sc
 
             rotation_flat, translation_flat = quat_affine.make_transform_from_reference(
                 n_xyz=n_xyz.reshape(-1, 3),
