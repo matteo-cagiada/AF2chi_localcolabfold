@@ -44,6 +44,7 @@ inline void minimize(const System& S, GpuSystem& G, std::vector<double>& x, doub
     double prev1 = 1e10, prev2 = 1e10;
     while (true) {
         G.setConstraintK(k); st.status = lb.run(tolerance / norm, maxIterations, st.evaluations); st.passes++;
+        if (st.status == LBFGSERR_NOTFINITE) break;   // AF2chi: no point in stiffer constraints; af2chi_relax fails on it
         G.copy(x.data(), G.x, 3 * n * 8, cudaMemcpyDeviceToHost);
         const double err = constraintError(S, x.data());
         if (err <= workingTol) break;

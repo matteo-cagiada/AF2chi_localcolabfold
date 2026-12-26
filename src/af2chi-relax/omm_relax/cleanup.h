@@ -141,6 +141,7 @@ inline Structure cleanProtein(Structure s, unsigned seed, CleanInfo& info) {
         norm /= nh; norm = norm < 1 ? 1 : std::sqrt(norm);
         lbfgs_parameter_t prm; lbfgs_parameter_init(&prm); prm.max_iterations = 0; prm.linesearch = LBFGS_LINESEARCH_BACKTRACKING_STRONG_WOLFE; prm.epsilon = 10.0 / norm; prm.xtol = 1e-7;
         lbfgsfloatval_t fx; lbfgs(3 * nh, x, &fx, soft, nullptr, &sd, &prm);
+        if (!std::isfinite(fx)) { lbfgs_free(x); fail("the terminal OXT could not be placed: its energy is not finite"); }   // AF2chi: else it stays where it started
         for (int o : oxts) for (int m = 0; m < 3; m++) X(o)[m] = x[3 * o + m];
         lbfgs_free(x);
         }

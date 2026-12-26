@@ -54,9 +54,10 @@ python src/af2chi-relax/tests/test_native_relax.py --pdb fold_unrelaxed_rank_001
 localcolabfold/colabfold-conda/bin/python src/af2chi-relax/tests/test_native_relax.py --with-jax
 ```
 
-From af2chi-relax 3 a relax whose energy is not finite after minimizing fails ("the energy is not finite"), and
-AF2χ rejects that attempt; before, it could loop forever (see [Vendored code](#vendored-code-omm_relax)). AF2χ warns
-when it loads an older library.
+From af2chi-relax 3 a relax fails if an energy or a force is not finite: the minimizer stops ("an energy or a force
+is not finite"), the energy after minimizing is not finite, or a terminal OXT cannot be placed. AF2χ rejects that
+attempt. Before, such a relax could loop forever, or return its starting structure as a success (see
+[Vendored code](#vendored-code-omm_relax)). AF2χ warns when it loads an older library.
 
 From af2chi-relax 2 the library times its stages (`af2chi_relax_timings`, `relax_native.last_timings()`): reading,
 cleaning and hydrogens (every pass), force field and restraints, GPU set-up (buffers, CUDA graph, first evaluation),
@@ -87,13 +88,18 @@ python check_pipeline_copy.py
   - In `lbfgs_gpu.cuh` and `lbfgs/lbfgs.cpp` (marked `AF2chi:`), an energy or gradient that is not finite stops the
     minimizer instead of passing its tests. Every comparison with NaN is false, so before this a NaN energy made the
     L-BFGS loop run forever. The line search treats such a trial as a step too long and halves it. The GPU minimizer
-    returns at once if the starting point has no finite energy or gradient, and goes back to the last valid point if a
-    new search direction is not finite. colabfold-cuda fixed the same loop later, in its own way (`50820ec`).
+    returns `LBFGSERR_NOTFINITE` (-2000, not a liblbfgs code) if the starting point has no finite energy or gradient,
+    if a new search direction is not finite, or if its line search gives up on a trial that is not finite. It then
+    goes back to the last valid point. colabfold-cuda fixed the same loop later, in its own way (`50820ec`).
+  - In `minimize.h`, a pass that returns `LBFGSERR_NOTFINITE` ends the minimization (no stiffer constraints), and
+    `af2chi_relax.cu` fails on it. In `cleanup.h`, the placement of a terminal OXT fails if its energy is not finite;
+    before, the OXT stayed where it started.
 
 To update the copy:
 
 1. Copy the files again.
-2. Re-apply the `fail()` change, and the non-finite checks unless upstream's minimizer now stops on a NaN energy.
+2. Re-apply the `fail()` change, and the non-finite checks (all marked `AF2chi:`) unless upstream's minimizer now
+   stops on a NaN energy and reports it.
 3. Run `tests/check_pipeline_copy.py`. If `relaxProtein` changed, bring `af2chi_relax.cu`'s `relaxWithChi` in step.
 4. Run the restraint checks.
 

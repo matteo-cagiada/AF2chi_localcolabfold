@@ -16,6 +16,7 @@ namespace omm_relax {
 
 constexpr int LBT = 256, LBM = 6, LBP = 128;   // threads a block, liblbfgs's m, at most this many blocks (partial sums)
 constexpr int LBQ = 6 + 5 * (LBM - 1);         // lbUpdate's first-pass sums
+constexpr int LBFGSERR_NOTFINITE = -2000;      // AF2chi: run() stopped on an energy or a force that is not finite (not a liblbfgs code)
 static_assert(LBT >= LBQ, "lbPartN writes a sum a thread");
 
 // the scalars between host and device (pinned, mapped): in ctl (the newest slot - liblbfgs's end before its ++ - and
@@ -221,7 +222,7 @@ struct GpuLbfgs {
         double dg; double fx = runTrial(0.0, dg); evaluations++;
         lbStart<<<L.nb, LBT, 0, E.st>>>(L); RCK(cudaStreamSynchronize(E.st)); RCK(cudaGetLastError());
         double xnorm = std::sqrt(hsum(H->start[0])), gnorm = std::sqrt(hsum(H->start[1]));
-        if (!std::isfinite(fx) || !std::isfinite(gnorm)) return LBFGSERR_ROUNDING_ERROR;   // AF2chi: no energy to minimize
+        if (!std::isfinite(fx) || !std::isfinite(gnorm)) return LBFGSERR_NOTFINITE;   // AF2chi: no energy to minimize
         if (xnorm < 1.0) xnorm = 1.0;
         if (gnorm / xnorm <= epsilon) return LBFGS_ALREADY_MINIMIZED;   // (each return with st idle)
         lbScaleNeg<<<L.nb, LBT, 0, E.st>>>(L, 1.0 / gnorm);   // (d = -g / |g|, so g.d = -|g|)
@@ -230,12 +231,13 @@ struct GpuLbfgs {
             // the line search (xp, gp: the current point, set by lbStart or the update)
             if (dginit > 0) { if (first) revert(); else RCK(cudaStreamSynchronize(E.st)); return LBFGSERR_INCREASEGRADIENT; }
             if (first) evaluations++;
-            const double finit = fx, dgtest = ftol * dginit; int count = 0, ls = 0;
+            const double finit = fx, dgtest = ftol * dginit; int count = 0, ls = 0; bool bad = false;   // (AF2chi: bad, the last trial not finite)
             for (;;) {
                 if (first) { fx = f1; dg = dg1; first = false; } else { fx = runTrial(step, dg); evaluations++; }
                 count++;
                 double width;
-                if (!std::isfinite(fx) || !std::isfinite(dg) || fx > finit + step * dgtest) width = 0.5;   // AF2chi: NaN is a step too far
+                bad = !std::isfinite(fx) || !std::isfinite(dg);
+                if (bad || fx > finit + step * dgtest) width = 0.5;   // AF2chi: NaN is a step too far
                 else if (dg < wolfe * dginit) width = 2.1;
                 else if (dg > -wolfe * dginit) width = 0.5;
                 else { ls = count; break; }
@@ -244,11 +246,11 @@ struct GpuLbfgs {
                 if (maxLinesearch <= count) { ls = LBFGSERR_MAXIMUMLINESEARCH; break; }
                 step *= width;
             }
-            if (ls < 0) { revert(); return ls; }   // (back to the previous point)
+            if (ls < 0) { revert(); return bad ? LBFGSERR_NOTFINITE : ls; }   // (back to the previous point; AF2chi: say why if it was NaN)
             // the norms, and (ahead of liblbfgs's tests - taken back if one stops it) the next direction and its first trial
             const int bound = LBM <= k ? LBM : k;
             f1 = runUpdateTrial(end, bound, xnorm, gnorm, dginit, dg1); first = true;
-            if (!std::isfinite(gnorm) || !std::isfinite(dginit)) { revert(); return LBFGSERR_ROUNDING_ERROR; }   // AF2chi: no direction
+            if (!std::isfinite(gnorm) || !std::isfinite(dginit)) { revert(); return LBFGSERR_NOTFINITE; }   // AF2chi: no direction
             if (xnorm < 1.0) xnorm = 1.0;
             if (gnorm / xnorm <= epsilon) { revert(); return LBFGS_SUCCESS; }
             if (maxIterations != 0 && maxIterations < k + 1) { revert(); return LBFGSERR_MAXIMUMITERATION; }
