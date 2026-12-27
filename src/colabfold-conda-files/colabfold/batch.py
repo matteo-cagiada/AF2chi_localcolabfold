@@ -2513,7 +2513,8 @@ def main():
         "--clash-threshold",##sc
         default=0.8,
         type=float,
-        help="Heavy-atom clash cutoff: atoms clash if distance < FACTOR*(r_i+r_j). Higher = stricter. Usable range: 0.65-0.80. Default is 0.8",
+        help="Heavy-atom clash cutoff: atoms clash if distance < FACTOR*(r_i+r_j). Higher = stricter. Usable range: 0.65-0.80. "
+        "Side chains that overlap by this rule after building are drawn again before the relax. Default is 0.8",
     )
 
     af2chi_group.add_argument(

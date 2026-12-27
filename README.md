@@ -42,6 +42,8 @@ AF2χ is currently available for Linux. It is built on [ColabFold](https://githu
 
 - **Fix: residues built on a line, and a relax that could hang. Pull and run the patcher again.** When a residue's CA–C bond lay exactly along z, AF2χ built that residue with all its atoms on a line through its CA. With coordinates in steps of 0.01 Å, as in xtc files, this happens to about one residue in 140,000, or one structure in 600 for a protein of 230 residues. The relax then hung at 100 % CPU with no message (the last residue of a chain, or a Trp, Asp or Glu, whose energy became NaN), or it ended and the structure was accepted with that residue damaged, often mirrored at its CA, without a warning. AF2χ now moves such a C by 0.001 Å before it builds the residue. Ensembles built before this fix from trajectory frames, or from other coordinates rounded to 0.01 Å, may hold such residues. In addition, the native relax no longer loops when an energy or a force becomes NaN for any other reason: it fails, and AF2χ rejects that attempt with a warning naming the file and draws again. Ten failed relaxes in a row stop the run. Part of the fix is in the compiled library (`libaf2chi_relax.so`), so `git pull` alone is not enough: run `./patcher_colabfold_linux.sh` again, with `nvcc` available and without `AF2CHI_SKIP_NATIVE_RELAX=1`, at a time when no AF2χ run is using the installation. If AF2χ loads an older library, the log warns `... is older than this AF2chi expects`.
 
+- **Fix: D residues from side chains drawn into each other. Pull and run the patcher again.** AF2χ draws χ1/χ2 for each residue on its own, so a side chain (often a Trp or Tyr ring) could be built through another residue's CB or backbone. The relax then pushed that CB through: about 5 % of the structures came out with a D residue (a mirrored CA), or a Thr or Ile with a mirrored CB, and the clash and RMSD filters did not catch it. This happened on any backbone, AF2's prediction or a template. AF2χ now checks each structure it builds with the clash rule of `--clash-threshold` and, before the relax, draws the side chains involved again from their populations, up to 50 times each, keeping a draw that overlaps nothing. After the relax it rejects any structure in which a CA, or the CB of a Thr or Ile, changed hand, and draws again. On two test proteins (299 structures) the structures with a D residue went from 6.4 % to none, and fewer were rejected for clashes. The redraw takes about 20–40 ms per structure for proteins of 76–132 residues. It moves some χ populations of the ensemble away from the fitted distributions, most for arginines. The log gives the side chains redrawn and every structure rejected for a mirrored residue. Ensembles made before this fix may contain D residues.
+
 ## ✨ What's new (Sept-Oct 2026 update)
 
 This release adds three things over the first version of AF2χ:
@@ -185,7 +187,9 @@ AF2chi:
                         (default: False)
   --clash-threshold CLASH_THRESHOLD
                         Heavy-atom clash cutoff: atoms clash if distance < FACTOR*(r_i+r_j).
-                        Higher = stricter. Usable range: 0.65-0.80. (default: 0.8)
+                        Higher = stricter. Usable range: 0.65-0.80. Side chains that overlap
+                        by this rule after building are drawn again before the relax.
+                        (default: 0.8)
   --relax-backend {auto,native,openmm}
                         Relax of the AF2chi ensemble: 'native' runs colabfold-cuda's GPU relax
                         (libaf2chi_relax.so), 'openmm' the original PDBFixer + OpenMM relax, 'auto'
@@ -434,8 +438,11 @@ INFO Generating ensemble of 100 structures for 1ubq
 INFO Backbone source: template ensemble (37 backbones, sampled uniformly)
 INFO Clash threshold: 0.8
 ...
+INFO Ensemble: 14.2 side chains redrawn per attempt, overlaps left in 31 attempt(s); 0 attempt(s) rejected for a mirrored CA or Thr/Ile CB
 INFO Ensemble creation complete - 100 structures - acceptance rate: 68.5% - total_tentatives: 146
 ```
+
+Side chains built into another residue are drawn again before the relax; "overlaps left" counts the structures in which some overlap remained after the redraw (the relax usually resolves it). A structure whose relax mirrored a residue is rejected and named in a line `Ensemble: attempt rejected, the relax mirrored ...`.
 
 A low acceptance rate means many sampled structures were rejected by the clash or RMSD filters. Lowering `--clash-threshold` (towards `0.65`) relaxes the clash criterion; note that generation stops after `3 × --n-struct-ensemble` attempts, so a very low acceptance rate can produce a smaller ensemble than requested. With `--n-struct-ensemble -1` the limit is 3 attempts per template, and the log names each template left out.
 

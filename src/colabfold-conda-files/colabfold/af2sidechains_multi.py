@@ -28,7 +28,7 @@ import os
 import time ##sc
 import warnings
 import logging ##sc
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as dataclass_replace ##sc
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional
 import json
@@ -40,6 +40,7 @@ import numpy as np
 import pandas as pd
 from ml_collections import ConfigDict
 from scipy.optimize import minimize
+from scipy.spatial import cKDTree ##sc
 from scipy.stats import circmean, circstd
 
 from Bio import PDB
@@ -1183,6 +1184,208 @@ def move_c_off_z(ca_xyz, c_xyz): ##sc
     return c_xyz, int(along_z.sum())
 
 
+def _dihedral_deg(p0, p1, p2, p3): ##sc
+    b0, b1, b2 = p0 - p1, p2 - p1, p3 - p2
+    b1 = b1 / np.linalg.norm(b1)
+    v, w = b0 - np.dot(b0, b1) * b1, b2 - np.dot(b2, b1) * b1
+    return np.degrees(np.arctan2(np.dot(np.cross(b1, v), w), np.dot(v, w)))
+
+
+def _rotate(xyz, idx, origin, axis, angle_deg): ##sc
+    """Turns xyz[idx] about the axis through origin by angle_deg (right hand), in place."""
+    k = axis / np.linalg.norm(axis)
+    t = np.radians(angle_deg)
+    p = xyz[idx] - origin
+    xyz[idx] = origin + p * np.cos(t) + np.cross(k, p) * np.sin(t) + np.outer(p @ k, k) * (1 - np.cos(t))
+
+
+class SideChainRedraw: ##sc
+    """Redraws sampled side chains that are built into another residue, before the relax.
+
+    chi1/chi2 are drawn for each residue on its own, so a side chain (often a Trp or Tyr ring) can be built through
+    another residue's CB or backbone. The relax, started from there, pushes that CB through: the residue comes out
+    with a mirrored CA (a D residue), or Thr/Ile with a mirrored CB, in about 5 % of structures.
+
+    An overlap is a pair that count_clashes would count at the same threshold (heavy atoms of two residues closer
+    than threshold x the sum of their vdW radii; not the fixed backbone pairs of adjacent residues, not SG-SG beyond
+    1.88 A) with at least one atom on a sampled side chain (the atoms chi1 turns). A side chain on another residue's
+    backbone or CB is redrawn; of two side chains, one at random. A redrawn residue draws chi1/chi2 again from its
+    fitted populations, up to TRIES times, and keeps the first draw whose side chain overlaps nothing, else the
+    least bad one, its present state included, so a redraw never makes the structure worse. Rounds repeat until no
+    overlap is left, no redraw helps or MAX_ROUNDS is reached.
+
+    The side chains are turned in place about their chi1 and chi2 bonds, as AlphaFold's frames build them, so the
+    structure is the one the frames would build from the new angles.
+    """
+
+    TRIES = 50
+    MAX_ROUNDS = 20
+    RADII = {"C": 1.70, "N": 1.55, "O": 1.52, "S": 1.80}  # count_clashes' radii for protein atoms
+    ADJACENT_BACKBONE_PAIRS = {frozenset(p) for p in (("C", "N"), ("O", "N"), ("CA", "N"), ("C", "CA"), ("C", "CD"))}
+    NEIGHBOUR_CA = 20.0  # A: residues whose CAs are farther apart cannot overlap (CA to side-chain tip <= 7.5 A)
+
+    def __init__(self, aatype, atom_mask, chain_index, residue_index, has_chi: dict, fitted_pops: dict,
+                 bins_deg, threshold: float, chi2layer: dict):
+        """aatype, atom_mask (n_res, 37), chain_index, residue_index: the built structure's (they are the same for
+        every member); has_chi: {restype: {"chi1": bool, "chi2": bool}}; fitted_pops: {"chi1": {"MET1": pops}, ...};
+        bins_deg: the bin centres (config.dihedral_angles); chi2layer: config.dict_chi2layer."""
+        rc = residue_constants
+        aatype = np.asarray(aatype)
+        names3 = [rc.restype_1to3.get(rc.restypes[a], "UNK") if a < len(rc.restypes) else "UNK" for a in aatype]
+        res, a37 = np.nonzero(np.asarray(atom_mask) > 0)
+        element = np.array([rc.atom_types[a][0] for a in a37])
+        keep = np.isin(element, list(self.RADII))
+        self.res, self.a37 = res[keep], a37[keep]
+        self.names = [rc.atom_types[a] for a in self.a37]
+        self.radius = np.array([self.RADII[e] for e in element[keep]])
+        self.chain = np.asarray(chain_index)[self.res]
+        self.num = np.asarray(residue_index)[self.res]
+        self.n_res = len(aatype)
+        self.bins = np.asarray(bins_deg, dtype=float)
+        self.threshold = float(threshold)
+        self.chi2layer = chi2layer
+        flat = {(int(r), int(a)): i for i, (r, a) in enumerate(zip(self.res, self.a37))}
+        self.chis = {}  # residue -> [(chi name, populations, 4 atom indices, indices it turns)], chi1 first
+        self.sampled = np.zeros(len(self.res), dtype=bool)
+        for r, name in enumerate(names3):
+            groups = {atom: g for atom, g, _ in rc.rigid_group_atom_positions.get(name, [])}
+            for c, chi in enumerate(("chi1", "chi2")):
+                if not has_chi.get(name, {}).get(chi) or c >= len(rc.chi_angles_atoms.get(name, [])):
+                    continue
+                quad = [flat.get((r, rc.atom_order[a])) for a in rc.chi_angles_atoms[name][c]]
+                moved = [flat[(r, rc.atom_order[a])] for a, g in groups.items() if g >= 4 + c and (r, rc.atom_order[a]) in flat]
+                key = f"{name}{r + 1}"
+                if None in quad or not moved or key not in fitted_pops[chi]:
+                    break
+                p = np.clip(np.asarray(fitted_pops[chi][key], dtype=float), 0, None)
+                self.chis.setdefault(r, []).append((chi, p / p.sum(), quad, moved))
+                if c == 0:
+                    self.sampled[moved] = True
+        self.side = {r: v[0][3] for r, v in self.chis.items()}
+        self.res_atoms = [np.nonzero(self.res == r)[0] for r in range(self.n_res)]
+
+    def __call__(self, positions, sampled_angles, rng):
+        """Returns (positions, sampled_angles, stats): new arrays with the redrawn side chains and their chi1/chi2,
+        and {"overlaps": at the start, "left": at the end, "redrawn": residues redrawn}."""
+        xyz = np.asarray(positions, dtype=np.float64)[self.res, self.a37]
+        self._base = xyz.copy()
+        ca = np.asarray(positions, dtype=np.float64)[:, residue_constants.atom_order["CA"]]
+        self._near = cKDTree(ca).query_ball_point(ca, self.NEIGHBOUR_CA)
+        self._others = {}
+        targets = {r: [np.degrees(np.arctan2(*np.asarray(sampled_angles)[r, self.chi2layer[chi]])) for chi, _, _, _ in v]
+                   for r, v in self.chis.items()}
+        start = {r: list(t) for r, t in targets.items()}
+        redrawn, first = set(), None
+        for _ in range(self.MAX_ROUNDS):
+            ov = self.overlaps(xyz)
+            if first is None:
+                first = len(ov)
+            if not ov:
+                break
+            pick = set()
+            for a, b in ov:
+                sa, sb = self.sampled[a], self.sampled[b]
+                if sa and sb:
+                    pick.add(self.res[a] if rng.random() < 0.5 else self.res[b])
+                else:
+                    pick.add(self.res[a] if sa else self.res[b])
+            improved = False
+            for r in rng.permutation(sorted(pick)):
+                now = self._badness(xyz, r)
+                if now[0] == 0:
+                    continue
+                best, best_t = now, list(targets[r])
+                for _ in range(self.TRIES):
+                    t = [self.bins[rng.choice(len(p), p=p)] for _, p, _, _ in self.chis[r]]
+                    self._build(xyz, r, t)
+                    b = self._badness(xyz, r)
+                    if b < best:
+                        best, best_t = b, t
+                    if b[0] == 0:
+                        break
+                targets[r] = best_t
+                self._build(xyz, r, best_t)
+                if best < now:
+                    improved = True
+                    redrawn.add(int(r))
+            if not improved:
+                break
+        # not those drawn back to where they started (angles compared modulo 360: atan2 gives 185 as -175)
+        redrawn = [r for r in redrawn if max(abs((a - b + 180.0) % 360.0 - 180.0) for a, b in zip(targets[r], start[r])) > 1e-6]
+        out_pos = np.array(positions, dtype=np.float64, copy=True)
+        out_ang = np.array(sampled_angles, copy=True)
+        for r in redrawn:
+            out_pos[r, self.a37[self.res_atoms[r]]] = xyz[self.res_atoms[r]]
+            for (chi, _, _, _), t in zip(self.chis[r], targets[r]):
+                out_ang[r, self.chi2layer[chi]] = np.sin(np.radians(t)), np.cos(np.radians(t))
+        return out_pos.astype(np.asarray(positions).dtype), out_ang, {
+            "overlaps": first or 0, "left": len(self.overlaps(xyz)), "redrawn": len(redrawn)}
+
+    def overlaps(self, xyz):
+        """[(atom, atom)]: the overlapping pairs with at least one atom on a sampled side chain."""
+        pairs = cKDTree(xyz).query_pairs(self.threshold * 2 * max(self.RADII.values()), output_type="ndarray")
+        i, j = pairs[:, 0], pairs[:, 1]
+        keep = (self.res[i] != self.res[j]) & (self.sampled[i] | self.sampled[j])
+        i, j = i[keep], j[keep]
+        d = np.linalg.norm(xyz[i] - xyz[j], axis=1)
+        keep = d < self.threshold * (self.radius[i] + self.radius[j])
+        out = []
+        for a, b, dist in zip(i[keep], j[keep], d[keep]):
+            na, nb = self.names[a], self.names[b]
+            if (self.chain[a] == self.chain[b] and abs(self.num[a] - self.num[b]) == 1
+                    and frozenset((na, nb)) in self.ADJACENT_BACKBONE_PAIRS):
+                continue
+            if na == "SG" and nb == "SG" and dist > 1.88:
+                continue
+            out.append((a, b))
+        return out
+
+    def _badness(self, xyz, r):
+        """(overlaps of residue r's sampled side chain, their summed depth below the limit)"""
+        side = self.side[r]
+        other = self._others.get(r)
+        if other is None:
+            other = self._others[r] = np.concatenate([self.res_atoms[s] for s in self._near[r] if s != r])
+        d = np.linalg.norm(xyz[other][None, :, :] - xyz[side][:, None, :], axis=2)
+        ratio = d / (self.radius[side][:, None] + self.radius[other][None, :])
+        bad = ratio < self.threshold
+        if bad.any():
+            sg = (np.array([self.names[i] == "SG" for i in side])[:, None]
+                  & np.array([self.names[i] == "SG" for i in other])[None, :])
+            bad &= ~(sg & (d > 1.88))
+        return int(bad.sum()), float((self.threshold - ratio)[bad].sum())
+
+    def _build(self, xyz, r, targets):
+        """Sets residue r's chi1/chi2 to targets (degrees), turning its side chain from the built one."""
+        side = self.side[r]
+        xyz[side] = self._base[side]
+        for (_, _, quad, moved), t in zip(self.chis[r], targets):
+            now = _dihedral_deg(*xyz[quad])
+            _rotate(xyz, moved, xyz[quad[2]], xyz[quad[2]] - xyz[quad[1]], (t - now + 180.0) % 360.0 - 180.0)
+
+
+def mirrored_residues(aatype, ref_positions, ref_mask, positions, mask) -> list: ##sc
+    """[(residue index, "CA" or "CB")]: residues whose CA, or the CB of Thr and Ile, has the other hand in
+    *positions* than in *ref_positions* (atom37 arrays of the same residues)."""
+    ao, order = residue_constants.atom_order, residue_constants.restype_order
+    ref_positions, positions = np.asarray(ref_positions), np.asarray(positions)
+    ref_mask, mask, aatype = np.asarray(ref_mask), np.asarray(mask), np.asarray(aatype)
+
+    def hand(p, centre, a, b, c):
+        u, v, w = p[:, a] - p[:, centre], p[:, b] - p[:, centre], p[:, c] - p[:, centre]
+        return np.sign(np.einsum("ij,ij->i", np.cross(u, v), w))
+
+    out = []
+    for restype, atoms in ((None, ("CA", "N", "C", "CB")), ("T", ("CB", "OG1", "CG2", "CA")), ("I", ("CB", "CG1", "CG2", "CA"))):
+        idx = [ao[a] for a in atoms]
+        ok = (ref_mask[:, idx] > 0).all(1) & (mask[:, idx] > 0).all(1)
+        if restype is not None:
+            ok &= aatype == order[restype]
+        bad = ok & (hand(ref_positions, *idx) != hand(positions, *idx))
+        out += [(int(r), atoms[0]) for r in np.nonzero(bad)[0]]
+    return out
+
+
 class create_pdb_ensemble:
     """Generate a relaxed PDB ensemble by sampling sidechain conformers.
 
@@ -1193,8 +1396,10 @@ class create_pdb_ensemble:
        backbones one by one in input order.
     2. Samples chi1/chi2 angles from the fitted population distributions.
     3. Builds atomic coordinates via AlphaFold's frame-based reconstruction.
-    4. Runs Amber relaxation.
-    5. Accepts the structure if it passes clash and RMSD filters.
+    4. Redraws side chains built into another residue (:class:`SideChainRedraw`).
+    5. Runs Amber relaxation.
+    6. Accepts the structure if it passes clash and RMSD filters and every CA
+       (and the CB of Thr and Ile) keeps its hand through the relax.
 
     Parameters
     ----------
@@ -1242,7 +1447,10 @@ class create_pdb_ensemble:
         self.clash_threshold = clash_threshold
         self.relax_attempts = 0  # seeds the native relax's hydrogen placement, one seed per attempt
         self.relax_failures_in_a_row = 0  ##sc native relax errors since the last relax that worked
-        self.timings = {"build": 0.0, "clash": 0.0, "relax": 0.0, "rmsd": 0.0}  ##sc seconds over all attempts
+        self.timings = {"build": 0.0, "redraw": 0.0, "clash": 0.0, "relax": 0.0, "rmsd": 0.0}  ##sc seconds over all attempts
+        self._redraw = None  ##sc the SideChainRedraw of this structure, made at the first attempt
+        self.redraw_totals = {"redrawn": 0, "left": 0}  ##sc side chains redrawn, attempts with overlaps left
+        self.mirrored_rejections = 0  ##sc attempts rejected for a mirrored CA or Thr/Ile CB
         self._has_chi = None  ##sc {restype: {"chi1": bool, "chi2": bool}}, read from config.res_has_chi once
         self._atom37_builders = {}  ##sc the jitted frames + torsions -> atom37 positions (monomer, multimer), compiled at first use
 
@@ -1378,7 +1586,10 @@ class create_pdb_ensemble:
         tm = {k: v / n_try for k, v in self.timings.items()} ##sc
         logger.info(f"Ensemble: {ensemble}/{n_target} structures in {_duration(total)}, {len(production_pool)} attempts; " ##sc
                     f"per attempt {total / n_try:.2f} s: relax {tm['relax']:.2f} s, building {tm['build']:.2f} s, " ##sc
-                    f"clash checks {tm['clash']:.2f} s, RMSD {tm['rmsd']:.2f} s") ##sc
+                    f"redraw {tm['redraw']:.3f} s, clash and chirality checks {tm['clash']:.2f} s, RMSD {tm['rmsd']:.2f} s") ##sc
+        logger.info(f"Ensemble: {self.redraw_totals['redrawn'] / n_try:.1f} side chains redrawn per attempt, " ##sc
+                    f"overlaps left in {self.redraw_totals['left']} attempt(s); " ##sc
+                    f"{self.mirrored_rejections} attempt(s) rejected for a mirrored CA or Thr/Ile CB") ##sc
         if not self.use_ref: ##sc
             self._write_backbone_record(jobname, records, backbone_names) ##sc
         return production_pool
@@ -1647,6 +1858,9 @@ class create_pdb_ensemble:
             structure = self.generate_structure_multimer(aatype, r3_bb, jnp_sampled_angles)
         else:
             structure = self.generate_structure(aatype, r3_bb, jnp_sampled_angles)
+        t_built = time.perf_counter() ##sc
+        structure, sampled_angles, redraw = self._redraw_overlaps(structure, sampled_angles, fitted_pops, clash_overlap_threhold) ##sc
+        t_redrawn = time.perf_counter() ##sc
 
         pdb_lines = to_pdb(class_to_np(structure))
 
@@ -1687,6 +1901,9 @@ class create_pdb_ensemble:
         t3 = time.perf_counter() ##sc
 
         check_clashes = count_clashes(relaxed_path,clash_overlap_threhold)
+        relaxed = from_pdb_string(relaxed_pdb_lines) ##sc
+        mirrored = mirrored_residues(structure.aatype, structure.atom_positions, structure.atom_mask, ##sc
+                                     relaxed.atom_positions, relaxed.atom_mask) ##sc
         t4 = time.perf_counter() ##sc
 
         if use_ref:
@@ -1702,18 +1919,38 @@ class create_pdb_ensemble:
 
         os.remove(unrelaxed_path)
         t5 = time.perf_counter() ##sc
-        for step, dt in (("build", t1 - t0), ("clash", t2 - t1 + t4 - t3), ("relax", t3 - t2), ("rmsd", t5 - t4)): ##sc
+        for step, dt in (("build", t1 - t0 - (t_redrawn - t_built)), ("redraw", t_redrawn - t_built), ##sc
+                         ("clash", t2 - t1 + t4 - t3), ("relax", t3 - t2), ("rmsd", t5 - t4)): ##sc
             self.timings[step] += dt ##sc
+        self.redraw_totals["redrawn"] += redraw["redrawn"] ##sc
+        self.redraw_totals["left"] += redraw["left"] > 0 ##sc
 
         rmsd_threshold = 1 + np.log(np.sqrt(len("".join(sequence)) / 100))
-        accepted = check_clashes == 0 and rmsd < rmsd_threshold ##sc
+        accepted = check_clashes == 0 and rmsd < rmsd_threshold and not mirrored ##sc
+        if mirrored: ##sc
+            self.mirrored_rejections += 1 ##sc
+            names = [f"{residue_constants.restype_1to3.get(residue_constants.restypes[structure.aatype[r]], 'UNK')}" ##sc
+                     f"{structure.residue_index[r]}:{atom}" for r, atom in mirrored] ##sc
+            logger.info(f"Ensemble: attempt rejected, the relax mirrored {', '.join(names)}") ##sc
         # one line per attempt, shown with --debug-logging ##sc
-        logger.debug(f"Ensemble attempt {self.relax_attempts}: clashes {clashes_unrelaxed} before relax, {check_clashes} after; " ##sc
+        logger.debug(f"Ensemble attempt {self.relax_attempts}: {redraw['overlaps']} overlaps after building, " ##sc
+                     f"{redraw['redrawn']} side chains redrawn, {redraw['left']} left; " ##sc
+                     f"clashes {clashes_unrelaxed} before relax, {check_clashes} after; mirrored {len(mirrored)}; " ##sc
                      f"RMSD {rmsd:.2f} A (threshold {rmsd_threshold:.2f}); {'accepted' if accepted else 'rejected'}; " ##sc
-                     f"{t5 - t0:.2f} s, relax {t3 - t2:.2f} s") ##sc
+                     f"{t5 - t0:.2f} s, redraw {t_redrawn - t_built:.3f} s, relax {t3 - t2:.2f} s") ##sc
         if not accepted: ##sc
             os.remove(relaxed_path)
         return accepted ##sc
+
+    def _redraw_overlaps(self, structure, sampled_angles, fitted_pops, threshold): ##sc
+        """The structure and its sampled angles with the side chains built into another residue redrawn
+        (:class:`SideChainRedraw`, at the clash threshold), and the redraw's stats."""
+        if self._redraw is None or self._redraw.threshold != threshold:
+            self._redraw = SideChainRedraw(structure.aatype, structure.atom_mask, structure.chain_index,
+                                           structure.residue_index, self._has_chi, fitted_pops,
+                                           self.config.dihedral_angles, threshold, self.config.dict_chi2layer)
+        positions, sampled_angles, stats = self._redraw(structure.atom_positions, sampled_angles, self.sampler)
+        return dataclass_replace(structure, atom_positions=positions), sampled_angles, stats
 
     # ------------------------------------------------------------------
     # Sidechain sampling
