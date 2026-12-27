@@ -1184,11 +1184,18 @@ def move_c_off_z(ca_xyz, c_xyz): ##sc
     return c_xyz, int(along_z.sum())
 
 
+def _cross(a, b): ##sc
+    """np.cross(a, b) for a (3,) and b (3,) or (n, 3): the same products and differences, without np.cross's overhead
+    (most of the redraw's time on 3-vectors)."""
+    return np.stack([a[1] * b[..., 2] - a[2] * b[..., 1], a[2] * b[..., 0] - a[0] * b[..., 2],
+                     a[0] * b[..., 1] - a[1] * b[..., 0]], axis=-1)
+
+
 def _dihedral_deg(p0, p1, p2, p3): ##sc
     b0, b1, b2 = p0 - p1, p2 - p1, p3 - p2
     b1 = b1 / np.linalg.norm(b1)
     v, w = b0 - np.dot(b0, b1) * b1, b2 - np.dot(b2, b1) * b1
-    return np.degrees(np.arctan2(np.dot(np.cross(b1, v), w), np.dot(v, w)))
+    return np.degrees(np.arctan2(np.dot(_cross(b1, v), w), np.dot(v, w)))
 
 
 def _rotate(xyz, idx, origin, axis, angle_deg): ##sc
@@ -1196,7 +1203,7 @@ def _rotate(xyz, idx, origin, axis, angle_deg): ##sc
     k = axis / np.linalg.norm(axis)
     t = np.radians(angle_deg)
     p = xyz[idx] - origin
-    xyz[idx] = origin + p * np.cos(t) + np.cross(k, p) * np.sin(t) + np.outer(p @ k, k) * (1 - np.cos(t))
+    xyz[idx] = origin + p * np.cos(t) + _cross(k, p) * np.sin(t) + np.outer(p @ k, k) * (1 - np.cos(t))
 
 
 class SideChainRedraw: ##sc
@@ -1263,8 +1270,13 @@ class SideChainRedraw: ##sc
                 if c == 0:
                     self.sampled[moved] = True
         self.side = {r: v[0][3] for r, v in self.chis.items()}
+        # the cumulative populations: a bin drawn as cdf.searchsorted(rng.random(), "right") is the one rng.choice(p=p)
+        # draws from the same random number (numpy's Generator.choice does exactly this)
+        self.cdf = {r: [np.cumsum(p) / np.cumsum(p)[-1] for _, p, _, _ in v] for r, v in self.chis.items()}
         self.res_atoms = [np.nonzero(self.res == r)[0] for r in range(self.n_res)]
+        self.is_sg = np.array([n == "SG" for n in self.names])
         self.mobile = self.sampled  # the side-chain atoms that can be redrawn (not those of fixed residues)
+        self._built = None  # while a call runs: {(residue, angles): its side chain built from them}
 
     def __call__(self, positions, sampled_angles, rng, fixed=()):
         """Returns (positions, sampled_angles, stats): new arrays with the redrawn side chains and their chi1/chi2,
@@ -1275,9 +1287,22 @@ class SideChainRedraw: ##sc
                 self.mobile[self.side[r]] = False
         xyz = np.asarray(positions, dtype=np.float64)[self.res, self.a37]
         self._base = xyz.copy()
-        ca = np.asarray(positions, dtype=np.float64)[:, residue_constants.atom_order["CA"]]
+        ao = residue_constants.atom_order
+        ca = np.asarray(positions, dtype=np.float64)[:, ao["CA"]]
         self._near = cKDTree(ca).query_ball_point(ca, self.NEIGHBOUR_CA)
         self._others = {}
+        # chi1 and chi2 turn a side chain about axes through its CB, so each of its atoms stays as far from the CB
+        # as it was built: _badness leaves out the atoms that can never come near enough to overlap
+        self._centre = np.where((np.asarray(positions)[:, ao["CB"]] != 0).any(axis=1)[:, None],
+                                np.asarray(positions, dtype=np.float64)[:, ao["CB"]], ca)
+        self._from_centre = np.linalg.norm(xyz - self._centre[self.res], axis=1)
+        self._built = {}
+        try:
+            return self._redraw(positions, sampled_angles, rng, xyz)
+        finally:
+            self._built = None
+
+    def _redraw(self, positions, sampled_angles, rng, xyz):
         targets = {r: [np.degrees(np.arctan2(*np.asarray(sampled_angles)[r, self.chi2layer[chi]])) for chi, _, _, _ in v]
                    for r, v in self.chis.items()}
         start = {r: list(t) for r, t in targets.items()}
@@ -1301,8 +1326,9 @@ class SideChainRedraw: ##sc
                 if now[0] == 0:
                     continue
                 best, best_t = now, list(targets[r])
+                cdfs = self.cdf[r]
                 for _ in range(self.TRIES):
-                    t = [self.bins[rng.choice(len(p), p=p)] for _, p, _, _ in self.chis[r]]
+                    t = [self.bins[cdf.searchsorted(rng.random(), side="right")] for cdf in cdfs]
                     self._build(xyz, r, t)
                     b = self._badness(xyz, r)
                     if b < best:
@@ -1349,25 +1375,42 @@ class SideChainRedraw: ##sc
     def _badness(self, xyz, r):
         """(overlaps of residue r's sampled side chain, their summed depth below the limit)"""
         side = self.side[r]
-        other = self._others.get(r)
-        if other is None:
-            other = self._others[r] = np.concatenate([self.res_atoms[s] for s in self._near[r] if s != r])
+        cached = self._others.get(r)
+        if cached is None:
+            other = np.concatenate([self.res_atoms[s] for s in self._near[r] if s != r])
+            # kept: an atom that can come within reach of r's side chain (which stays within `far` of r's CB): one
+            # that cannot move, by where it is; one on a side chain that can be redrawn, by its own CB and distance
+            reach = self.threshold * 2 * max(self.RADII.values()) + 0.01
+            far = self._from_centre[side].max()
+            mob = self.mobile[other]
+            gap = np.where(mob, np.linalg.norm(self._centre[self.res[other]] - self._centre[r], axis=1) - self._from_centre[other],
+                           np.linalg.norm(xyz[other] - self._centre[r], axis=1))
+            other = other[gap <= far + reach]
+            cached = self._others[r] = (other, self.radius[side][:, None] + self.radius[other][None, :],
+                                        self.is_sg[side][:, None] & self.is_sg[other][None, :])
+        other, radii, sg = cached
         d = np.linalg.norm(xyz[other][None, :, :] - xyz[side][:, None, :], axis=2)
-        ratio = d / (self.radius[side][:, None] + self.radius[other][None, :])
+        ratio = d / radii
         bad = ratio < self.threshold
         if bad.any():
-            sg = (np.array([self.names[i] == "SG" for i in side])[:, None]
-                  & np.array([self.names[i] == "SG" for i in other])[None, :])
             bad &= ~(sg & (d > 1.88))
         return int(bad.sum()), float((self.threshold - ratio)[bad].sum())
 
     def _build(self, xyz, r, targets):
         """Sets residue r's chi1/chi2 to targets (degrees), turning its side chain from the built one."""
         side = self.side[r]
+        if self._built is not None:  # (during a call the rest of residue r does not move: the same angles build the same)
+            key = (int(r), tuple(float(t) for t in targets))
+            done = self._built.get(key)
+            if done is not None:
+                xyz[side] = done
+                return
         xyz[side] = self._base[side]
         for (_, _, quad, moved), t in zip(self.chis[r], targets):
             now = _dihedral_deg(*xyz[quad])
             _rotate(xyz, moved, xyz[quad[2]], xyz[quad[2]] - xyz[quad[1]], (t - now + 180.0) % 360.0 - 180.0)
+        if self._built is not None:
+            self._built[key] = xyz[side]
 
 
 def disulfide_pairs(aatype, positions, max_distance: float = 2.5): ##sc
