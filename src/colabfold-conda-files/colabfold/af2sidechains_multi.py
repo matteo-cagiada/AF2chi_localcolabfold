@@ -1215,7 +1215,8 @@ class SideChainRedraw: ##sc
     overlap is left, no redraw helps or MAX_ROUNDS is reached.
 
     The side chains are turned in place about their chi1 and chi2 bonds, as AlphaFold's frames build them, so the
-    structure is the one the frames would build from the new angles.
+    structure is the one the frames would build from the new angles. Residues passed as *fixed* (the Cys of a
+    disulfide, drawn by :class:`DisulfideDraw`) are kept as drawn and count as fixed atoms, like a backbone.
     """
 
     TRIES = 50
@@ -1263,10 +1264,15 @@ class SideChainRedraw: ##sc
                     self.sampled[moved] = True
         self.side = {r: v[0][3] for r, v in self.chis.items()}
         self.res_atoms = [np.nonzero(self.res == r)[0] for r in range(self.n_res)]
+        self.mobile = self.sampled  # the side-chain atoms that can be redrawn (not those of fixed residues)
 
-    def __call__(self, positions, sampled_angles, rng):
+    def __call__(self, positions, sampled_angles, rng, fixed=()):
         """Returns (positions, sampled_angles, stats): new arrays with the redrawn side chains and their chi1/chi2,
-        and {"overlaps": at the start, "left": at the end, "redrawn": residues redrawn}."""
+        and {"overlaps": at the start, "left": at the end, "redrawn": residues redrawn}. fixed: residues kept as drawn."""
+        self.mobile = self.sampled.copy()
+        for r in fixed:
+            if r in self.side:
+                self.mobile[self.side[r]] = False
         xyz = np.asarray(positions, dtype=np.float64)[self.res, self.a37]
         self._base = xyz.copy()
         ca = np.asarray(positions, dtype=np.float64)[:, residue_constants.atom_order["CA"]]
@@ -1284,7 +1290,7 @@ class SideChainRedraw: ##sc
                 break
             pick = set()
             for a, b in ov:
-                sa, sb = self.sampled[a], self.sampled[b]
+                sa, sb = self.mobile[a], self.mobile[b]
                 if sa and sb:
                     pick.add(self.res[a] if rng.random() < 0.5 else self.res[b])
                 else:
@@ -1322,10 +1328,10 @@ class SideChainRedraw: ##sc
             "overlaps": first or 0, "left": len(self.overlaps(xyz)), "redrawn": len(redrawn)}
 
     def overlaps(self, xyz):
-        """[(atom, atom)]: the overlapping pairs with at least one atom on a sampled side chain."""
+        """[(atom, atom)]: the overlapping pairs with at least one atom on a side chain that can be redrawn."""
         pairs = cKDTree(xyz).query_pairs(self.threshold * 2 * max(self.RADII.values()), output_type="ndarray")
         i, j = pairs[:, 0], pairs[:, 1]
-        keep = (self.res[i] != self.res[j]) & (self.sampled[i] | self.sampled[j])
+        keep = (self.res[i] != self.res[j]) & (self.mobile[i] | self.mobile[j])
         i, j = i[keep], j[keep]
         d = np.linalg.norm(xyz[i] - xyz[j], axis=1)
         keep = d < self.threshold * (self.radius[i] + self.radius[j])
@@ -1364,6 +1370,87 @@ class SideChainRedraw: ##sc
             _rotate(xyz, moved, xyz[quad[2]], xyz[quad[2]] - xyz[quad[1]], (t - now + 180.0) % 360.0 - 180.0)
 
 
+def disulfide_pairs(aatype, positions, max_distance: float = 2.5): ##sc
+    """[(i, j)]: the Cys residues whose SG atoms are within max_distance A in *positions* (atom37), each Cys in one
+    pair at most, closest first. None when a Cys has no SG there (all zeros: a template without side chains)."""
+    cys = np.nonzero(np.asarray(aatype) == residue_constants.restype_order["C"])[0]
+    if len(cys) < 2:
+        return []
+    sg = np.asarray(positions, dtype=np.float64)[cys, residue_constants.atom_order["SG"]]
+    if (np.abs(sg).sum(axis=1) < 1e-6).any():
+        return None
+    d = np.linalg.norm(sg[:, None] - sg[None, :], axis=2)
+    pairs, used = [], set()
+    for a, b in sorted(zip(*np.triu_indices(len(cys), 1)), key=lambda ab: d[ab]):
+        if d[a, b] <= max_distance and a not in used and b not in used:
+            pairs.append((int(cys[a]), int(cys[b])))
+            used |= {a, b}
+    return pairs
+
+
+class DisulfideDraw: ##sc
+    """Draws the chi1 of the two Cys of each disulfide together, so that the bridge is built.
+
+    chi1 is drawn for each residue on its own, so the two SG of a disulfide often end up apart, and the relax bonds
+    two SG only when they start within 3 A: 26-46 % of structures had a broken disulfide. For each bridge, every pair
+    of chi1 bins is scored by the bridge geometry it builds (SG-SG 2.04 A, CB-SG-SG 104 deg, CB-SG-SG-CB +-90 deg),
+    and one pair with SG-SG under 3 A is drawn with weight pops_i x pops_j x exp(-score / 2). When the populations
+    put no weight on such pairs, the geometry alone decides; a bridge the backbone cannot close is left as drawn.
+    """
+
+    IDEAL = (2.04, 104.0, 90.0)  # SG-SG (A), CB-SG-SG (deg), |CB-SG-SG-CB| (deg)
+    WIDTH = (0.2, 10.0, 20.0)
+    MAX_SG_SG = 3.0              # A: the relax bonds two SG within 0.3 nm (Topology.createDisulfideBonds)
+
+    def __init__(self, fitted_pops: dict, bins_deg, chi1_layer: int):
+        self.pops = fitted_pops["chi1"]
+        self.bins = np.asarray(bins_deg, dtype=float)
+        self.layer = chi1_layer
+
+    def _sg_by_bin(self, x):
+        """SG positions (n_bins, 3) for every chi1 bin, turned about CA-CB from the built SG; x: N, CA, CB, SG."""
+        n, ca, cb, sg = x
+        k = (cb - ca) / np.linalg.norm(cb - ca)
+        t = np.radians(self.bins - _dihedral_deg(n, ca, cb, sg))[:, None]
+        p = sg - cb
+        return cb + p * np.cos(t) + np.cross(k, p) * np.sin(t) + np.outer(1 - np.cos(t), np.dot(p, k) * k)
+
+    def __call__(self, positions, sampled_angles, pairs, rng):
+        """Returns (positions, sampled_angles), new arrays with the chi1 and SG of each bridged Cys pair set."""
+        ao = residue_constants.atom_order
+        pos = np.array(positions, dtype=np.float64, copy=True)
+        ang = np.array(sampled_angles, copy=True)
+        for i, j in pairs:
+            xi, xj = (pos[r, [ao["N"], ao["CA"], ao["CB"], ao["SG"]]] for r in (i, j))
+            si, sj = self._sg_by_bin(xi), self._sg_by_bin(xj)            # (n_bins, 3)
+            v = sj[None, :, :] - si[:, None, :]                          # SG_i -> SG_j for every bin pair
+            d = np.linalg.norm(v, axis=2)
+            ui, uj = xi[2] - si, xj[2] - sj                              # SG -> CB
+            a1 = np.degrees(np.arccos(np.clip(np.einsum("ak,abk->ab", ui, v) / (np.linalg.norm(ui, axis=1)[:, None] * d), -1, 1)))
+            a2 = np.degrees(np.arccos(np.clip(np.einsum("bk,abk->ab", uj, -v) / (np.linalg.norm(uj, axis=1)[None, :] * d), -1, 1)))
+            n1, n2 = np.cross(-ui[:, None, :], v), np.cross(v, uj[None, :, :])   # planes CB_i SG_i SG_j, SG_i SG_j CB_j
+            cosd = np.einsum("abk,abk->ab", n1, n2) / (np.linalg.norm(n1, axis=2) * np.linalg.norm(n2, axis=2))
+            dih = np.degrees(np.arccos(np.clip(cosd, -1, 1)))           # |CB-SG-SG-CB|
+            (d0, a0, h0), (wd, wa, wh) = self.IDEAL, self.WIDTH
+            score = ((d - d0) / wd) ** 2 + ((a1 - a0) / wa) ** 2 + ((a2 - a0) / wa) ** 2 + ((dih - h0) / wh) ** 2
+            ok = d < self.MAX_SG_SG
+            if not ok.any():
+                continue
+            name_i, name_j = f"CYS{i + 1}", f"CYS{j + 1}"
+            with np.errstate(divide="ignore"):
+                logp = (np.log(np.asarray(self.pops[name_i], dtype=float))[:, None]
+                        + np.log(np.asarray(self.pops[name_j], dtype=float))[None, :]) if name_i in self.pops and name_j in self.pops else 0.0
+            logw = np.where(ok, logp - score / 2, -np.inf)
+            if not np.isfinite(logw).any():
+                logw = np.where(ok, -score / 2, -np.inf)
+            w = np.exp(logw - logw.max())
+            a, b = np.unravel_index(rng.choice(w.size, p=(w / w.sum()).ravel()), w.shape)
+            pos[i, ao["SG"]], pos[j, ao["SG"]] = si[a], sj[b]
+            ang[i, self.layer] = np.sin(np.radians(self.bins[a])), np.cos(np.radians(self.bins[a]))
+            ang[j, self.layer] = np.sin(np.radians(self.bins[b])), np.cos(np.radians(self.bins[b]))
+        return pos.astype(np.asarray(positions).dtype), ang
+
+
 def mirrored_residues(aatype, ref_positions, ref_mask, positions, mask) -> list: ##sc
     """[(residue index, "CA" or "CB")]: residues whose CA, or the CB of Thr and Ile, has the other hand in
     *positions* than in *ref_positions* (atom37 arrays of the same residues)."""
@@ -1395,7 +1482,10 @@ class create_pdb_ensemble:
        available), or, with ``config.n_struct_ensemble == -1``, takes the
        backbones one by one in input order.
     2. Samples chi1/chi2 angles from the fitted population distributions.
-    3. Builds atomic coordinates via AlphaFold's frame-based reconstruction.
+    3. Builds atomic coordinates via AlphaFold's frame-based reconstruction,
+       with the chi1 of the two Cys of each disulfide drawn together
+       (:class:`DisulfideDraw`; the disulfides of the input template, or of
+       the AF2 prediction when the template has no side chains).
     4. Redraws side chains built into another residue (:class:`SideChainRedraw`).
     5. Runs Amber relaxation.
     6. Accepts the structure if it passes clash and RMSD filters and every CA
@@ -1449,6 +1539,7 @@ class create_pdb_ensemble:
         self.relax_failures_in_a_row = 0  ##sc native relax errors since the last relax that worked
         self.timings = {"build": 0.0, "redraw": 0.0, "clash": 0.0, "relax": 0.0, "rmsd": 0.0}  ##sc seconds over all attempts
         self._redraw = None  ##sc the SideChainRedraw of this structure, made at the first attempt
+        self._disulfide = None  ##sc the DisulfideDraw of this structure, made at the first attempt with a disulfide
         self.redraw_totals = {"redrawn": 0, "left": 0}  ##sc side chains redrawn, attempts with overlaps left
         self.mirrored_rejections = 0  ##sc attempts rejected for a mirrored CA or Thr/Ile CB
         self._has_chi = None  ##sc {restype: {"chi1": bool, "chi2": bool}}, read from config.res_has_chi once
@@ -1536,6 +1627,7 @@ class create_pdb_ensemble:
         else: ##sc
             logger.info(f"Backbone source: template ensemble ({len(usable)} backbones, sampled uniformly)") ##sc
         logger.info(f"Clash threshold: {self.clash_threshold}") ##sc
+        bridges = self._disulfides(backbone, aatype_list, usable) ##sc
 
         t_start = time.perf_counter() ##sc
         if in_order: ##sc
@@ -1546,7 +1638,8 @@ class create_pdb_ensemble:
                 for attempt in range(1, self.ATTEMPTS_PER_BACKBONE + 1): ##sc
                     production_pool.append( ##sc
                         self.ensemble_creation_iteration( ##sc
-                            sequence, aatype_list[b], r3_bb_list[b], angles, fitted_pops, jobname, b, self.use_ref, self.clash_threshold ##sc
+                            sequence, aatype_list[b], r3_bb_list[b], angles, fitted_pops, jobname, b, self.use_ref, self.clash_threshold, ##sc
+                            bridges[b] ##sc
                         ) ##sc
                     ) ##sc
                     if production_pool[-1]: ##sc
@@ -1568,7 +1661,8 @@ class create_pdb_ensemble:
 
                 production_pool.append(
                     self.ensemble_creation_iteration(
-                        sequence, aatype_list[b], r3_bb_list[b], angles, fitted_pops, jobname, ensemble, self.use_ref,self.clash_threshold ##sc
+                        sequence, aatype_list[b], r3_bb_list[b], angles, fitted_pops, jobname, ensemble, self.use_ref,self.clash_threshold, ##sc
+                        bridges[b] ##sc
                     )
                 )
                 attempts += 1 ##sc
@@ -1603,6 +1697,32 @@ class create_pdb_ensemble:
     # row stop the run instead, since the cause is then not one structure (a GPU ##sc
     # error, an input the relax cannot take). ##sc
     MAX_RELAX_FAILURES_IN_A_ROW = 10 ##sc
+
+    def _disulfides(self, backbone, aatype_list, usable) -> dict: ##sc
+        """{backbone index: [(Cys, Cys)]}: the disulfides of each input template (SG within 2.5 A), or of the AF2
+        prediction when the backbones are frames or a template has no SG; logged once."""
+        arr = np.asarray(backbone)
+        atoms = arr.ndim == 4 and arr.shape[-2:] == (residue_constants.atom_type_num, 3)
+        pred, out, sources = None, {}, set()
+        for b in usable:
+            pairs = disulfide_pairs(aatype_list[b], arr[b]) if atoms else None
+            if pairs is None:
+                if pred is None:
+                    ref = Path(self.reference_pdb_path) if self.reference_pdb_path else None
+                    p = from_pdb_string(ref.read_text()) if ref is not None and ref.exists() else None
+                    pred = (disulfide_pairs(p.aatype, p.atom_positions) or []) if p is not None else []
+                pairs = pred
+                sources.add("the AF2 prediction")
+            else:
+                sources.add("the input template" + ("s" if len(usable) > 1 else ""))
+            out[b] = sorted(pairs)
+        names = lambda pairs: ", ".join(f"CYS{i + 1}-CYS{j + 1}" for i, j in pairs)
+        sets = {tuple(v) for v in out.values()}
+        if any(sets):
+            what = names(next(iter(sets))) if len(sets) == 1 else \
+                f"{len(sets)} different sets, e.g. {names(max(sets, key=len))}"
+            logger.info(f"Disulfides (from {' and '.join(sorted(sources))}): {what}; the chi1 of each pair are drawn together") ##sc
+        return out
 
     @staticmethod
     def _empty_backbones(backbone, n_bb: int) -> set: ##sc
@@ -1821,7 +1941,8 @@ class create_pdb_ensemble:
         jobname: str,
         ensemble: int,
         use_ref: bool,
-        clash_overlap_threhold:float
+        clash_overlap_threhold:float,
+        bridges: list = () ##sc
     ) -> bool:
         """Generate, relax, and validate a single ensemble member.
 
@@ -1843,6 +1964,8 @@ class create_pdb_ensemble:
             Index of this ensemble member (used in file names).
         use_ref:
             When *True* RMSD is computed against the reference structure.
+        bridges:
+            The disulfides of this backbone, [(Cys, Cys)] residue indices.
 
         Returns
         -------
@@ -1858,8 +1981,14 @@ class create_pdb_ensemble:
             structure = self.generate_structure_multimer(aatype, r3_bb, jnp_sampled_angles)
         else:
             structure = self.generate_structure(aatype, r3_bb, jnp_sampled_angles)
+        if bridges: ##sc
+            if self._disulfide is None: ##sc
+                self._disulfide = DisulfideDraw(fitted_pops, self.config.dihedral_angles, self.config.dict_chi2layer["chi1"]) ##sc
+            positions, sampled_angles = self._disulfide(structure.atom_positions, sampled_angles, bridges, self.sampler) ##sc
+            structure = dataclass_replace(structure, atom_positions=positions) ##sc
         t_built = time.perf_counter() ##sc
-        structure, sampled_angles, redraw = self._redraw_overlaps(structure, sampled_angles, fitted_pops, clash_overlap_threhold) ##sc
+        structure, sampled_angles, redraw = self._redraw_overlaps(structure, sampled_angles, fitted_pops, clash_overlap_threhold, ##sc
+                                                                  {r for pair in bridges for r in pair}) ##sc
         t_redrawn = time.perf_counter() ##sc
 
         pdb_lines = to_pdb(class_to_np(structure))
@@ -1942,14 +2071,14 @@ class create_pdb_ensemble:
             os.remove(relaxed_path)
         return accepted ##sc
 
-    def _redraw_overlaps(self, structure, sampled_angles, fitted_pops, threshold): ##sc
+    def _redraw_overlaps(self, structure, sampled_angles, fitted_pops, threshold, fixed=()): ##sc
         """The structure and its sampled angles with the side chains built into another residue redrawn
-        (:class:`SideChainRedraw`, at the clash threshold), and the redraw's stats."""
+        (:class:`SideChainRedraw`, at the clash threshold; the residues in *fixed* kept as drawn), and the redraw's stats."""
         if self._redraw is None or self._redraw.threshold != threshold:
             self._redraw = SideChainRedraw(structure.aatype, structure.atom_mask, structure.chain_index,
                                            structure.residue_index, self._has_chi, fitted_pops,
                                            self.config.dihedral_angles, threshold, self.config.dict_chi2layer)
-        positions, sampled_angles, stats = self._redraw(structure.atom_positions, sampled_angles, self.sampler)
+        positions, sampled_angles, stats = self._redraw(structure.atom_positions, sampled_angles, self.sampler, fixed)
         return dataclass_replace(structure, atom_positions=positions), sampled_angles, stats
 
     # ------------------------------------------------------------------
