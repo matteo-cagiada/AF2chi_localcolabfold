@@ -1406,6 +1406,7 @@ class DisulfideDraw: ##sc
         self.pops = fitted_pops["chi1"]
         self.bins = np.asarray(bins_deg, dtype=float)
         self.layer = chi1_layer
+        self.left_open = 0  # disulfides no chi1 pair could close (the backbone keeps the two SG apart)
 
     def _sg_by_bin(self, x):
         """SG positions (n_bins, 3) for every chi1 bin, turned about CA-CB from the built SG; x: N, CA, CB, SG."""
@@ -1435,6 +1436,7 @@ class DisulfideDraw: ##sc
             score = ((d - d0) / wd) ** 2 + ((a1 - a0) / wa) ** 2 + ((a2 - a0) / wa) ** 2 + ((dih - h0) / wh) ** 2
             ok = d < self.MAX_SG_SG
             if not ok.any():
+                self.left_open += 1
                 continue
             name_i, name_j = f"CYS{i + 1}", f"CYS{j + 1}"
             with np.errstate(divide="ignore"):
@@ -1484,8 +1486,8 @@ class create_pdb_ensemble:
     2. Samples chi1/chi2 angles from the fitted population distributions.
     3. Builds atomic coordinates via AlphaFold's frame-based reconstruction,
        with the chi1 of the two Cys of each disulfide drawn together
-       (:class:`DisulfideDraw`; the disulfides of the input template, or of
-       the AF2 prediction when the template has no side chains).
+       (:class:`DisulfideDraw`; a disulfide is a Cys pair bonded in any input
+       template, or in the AF2 prediction when building on AF2's backbone).
     4. Redraws side chains built into another residue (:class:`SideChainRedraw`).
     5. Runs Amber relaxation.
     6. Accepts the structure if it passes clash and RMSD filters and every CA
@@ -1684,6 +1686,9 @@ class create_pdb_ensemble:
         logger.info(f"Ensemble: {self.redraw_totals['redrawn'] / n_try:.1f} side chains redrawn per attempt, " ##sc
                     f"overlaps left in {self.redraw_totals['left']} attempt(s); " ##sc
                     f"{self.mirrored_rejections} attempt(s) rejected for a mirrored CA or Thr/Ile CB") ##sc
+        if self._disulfide is not None and self._disulfide.left_open: ##sc
+            logger.warning(f"Ensemble: {self._disulfide.left_open} disulfide(s) left open in all: on those backbones " ##sc
+                           f"no chi1 brings the two SG within {DisulfideDraw.MAX_SG_SG} A") ##sc
         if not self.use_ref: ##sc
             self._write_backbone_record(jobname, records, backbone_names) ##sc
         return production_pool
@@ -1699,30 +1704,41 @@ class create_pdb_ensemble:
     MAX_RELAX_FAILURES_IN_A_ROW = 10 ##sc
 
     def _disulfides(self, backbone, aatype_list, usable) -> dict: ##sc
-        """{backbone index: [(Cys, Cys)]}: the disulfides of each input template (SG within 2.5 A), or of the AF2
-        prediction when the backbones are frames or a template has no SG; logged once."""
+        """{backbone index: [(Cys, Cys)]}: the disulfides to close on each backbone; logged once.
+
+        With template backbones (atoms), a Cys pair is a disulfide if its SG atoms are within 2.5 A in any template:
+        two free thiols do not come that close, while frames of a simulation, and more so back-mapped ones, often
+        leave a bond open (SG 3-4 A). The disulfide is then closed on every backbone that lets the two SG meet
+        (:class:`DisulfideDraw`). With AF2's backbone, or templates without SG atoms, the AF2 prediction's are used.
+        """
         arr = np.asarray(backbone)
         atoms = arr.ndim == 4 and arr.shape[-2:] == (residue_constants.atom_type_num, 3)
-        pred, out, sources = None, {}, set()
-        for b in usable:
-            pairs = disulfide_pairs(aatype_list[b], arr[b]) if atoms else None
-            if pairs is None:
-                if pred is None:
-                    ref = Path(self.reference_pdb_path) if self.reference_pdb_path else None
-                    p = from_pdb_string(ref.read_text()) if ref is not None and ref.exists() else None
-                    pred = (disulfide_pairs(p.aatype, p.atom_positions) or []) if p is not None else []
-                pairs = pred
-                sources.add("the AF2 prediction")
-            else:
-                sources.add("the input template" + ("s" if len(usable) > 1 else ""))
-            out[b] = sorted(pairs)
-        names = lambda pairs: ", ".join(f"CYS{i + 1}-CYS{j + 1}" for i, j in pairs)
-        sets = {tuple(v) for v in out.values()}
-        if any(sets):
-            what = names(next(iter(sets))) if len(sets) == 1 else \
-                f"{len(sets)} different sets, e.g. {names(max(sets, key=len))}"
-            logger.info(f"Disulfides (from {' and '.join(sorted(sources))}): {what}; the chi1 of each pair are drawn together") ##sc
-        return out
+        seen, n_frames = {}, 0
+        for b in (usable if atoms else []):
+            pairs = disulfide_pairs(aatype_list[b], arr[b])
+            if pairs is not None:  # None: a template without SG atoms
+                n_frames += 1
+                for pair in pairs:
+                    seen[pair] = seen.get(pair, 0) + 1
+        if n_frames:
+            pairs, used = [], set()
+            for pair, n in sorted(seen.items(), key=lambda kv: (-kv[1], kv[0])):  # a Cys in two pairs: the more frequent
+                if used.isdisjoint(pair):
+                    pairs.append(pair)
+                    used |= set(pair)
+            pairs = sorted(pairs)
+            source = "the input template" + ("s" if n_frames > 1 else "")
+            closed = lambda pair: f" (closed in {seen[pair]} of {n_frames})" if n_frames > 1 else ""
+        else:
+            ref = Path(self.reference_pdb_path) if self.reference_pdb_path else None
+            p = from_pdb_string(ref.read_text()) if ref is not None and ref.exists() else None
+            pairs = sorted(disulfide_pairs(p.aatype, p.atom_positions) or []) if p is not None else []
+            source, closed = "the AF2 prediction", lambda pair: ""
+        if pairs:
+            logger.info(f"Disulfides (from {source}): " ##sc
+                        + ", ".join(f"CYS{i + 1}-CYS{j + 1}{closed((i, j))}" for i, j in pairs)
+                        + "; the chi1 of each pair are drawn together, on every backbone")
+        return {b: pairs for b in usable}
 
     @staticmethod
     def _empty_backbones(backbone, n_bb: int) -> set: ##sc
