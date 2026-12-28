@@ -1184,6 +1184,28 @@ def move_c_off_z(ca_xyz, c_xyz): ##sc
     return c_xyz, int(along_z.sum())
 
 
+def template_psi(angles, positions): ##sc
+    """Returns angles (residues, 7, 2: sine and cosine) with each residue's psi taken from this template, positions
+    (residues, atoms, 3) in atom37 order, and how many residues kept the predicted psi.
+
+    A residue is built from its N, CA and C; its O is then placed by turning about CA-C by psi. The network predicts
+    one psi for all templates, so on a template whose psi is far from it the O starts on the wrong side of the peptide
+    bond. Here psi is the template's own, from N, CA, C and the next residue's N. Where there is no peptide bond to the
+    next residue (a chain end, a gap, missing atoms), the predicted psi stays.
+    """
+    angles = np.array(angles, copy=True)
+    x = np.asarray(positions, dtype=np.float64)
+    n, ca, c, after = x[:-1, 0], x[:-1, 1], x[:-1, 2], x[1:, 0]
+    u, v, w = ca - n, c - ca, after - c
+    m, k = np.cross(u, v), np.cross(v, w)
+    psi = np.arctan2(np.linalg.norm(v, axis=-1) * (u * k).sum(-1), (m * k).sum(-1))
+    length = lambda d: np.linalg.norm(d, axis=-1)
+    bonded = np.flatnonzero((length(u) > 0.5) & (length(v) > 0.5) & (length(w) > 0.5) & (length(w) < 2.5))
+    angles[bonded, 2, 0] = np.sin(psi[bonded])
+    angles[bonded, 2, 1] = np.cos(psi[bonded])
+    return angles, len(angles) - len(bonded)
+
+
 def _cross(a, b): ##sc
     """np.cross(a, b) for a (3,) and b (3,) or (n, 3): the same products and differences, without np.cross's overhead
     (most of the redraw's time on 3-vectors)."""
@@ -1673,6 +1695,7 @@ class create_pdb_ensemble:
             logger.info(f"Backbone source: template ensemble ({len(usable)} backbones, sampled uniformly)") ##sc
         logger.info(f"Clash threshold: {self.clash_threshold}") ##sc
         bridges = self._disulfides(backbone, aatype_list, usable) ##sc
+        frame_angles = self._template_angles(backbone, angles, usable) ##sc
 
         t_start = time.perf_counter() ##sc
         if in_order: ##sc
@@ -1683,8 +1706,8 @@ class create_pdb_ensemble:
                 for attempt in range(1, self.ATTEMPTS_PER_BACKBONE + 1): ##sc
                     production_pool.append( ##sc
                         self.ensemble_creation_iteration( ##sc
-                            sequence, aatype_list[b], r3_bb_list[b], angles, fitted_pops, jobname, b, self.use_ref, self.clash_threshold, ##sc
-                            bridges[b] ##sc
+                            sequence, aatype_list[b], r3_bb_list[b], frame_angles[b], fitted_pops, jobname, b, self.use_ref, ##sc
+                            self.clash_threshold, bridges[b] ##sc
                         ) ##sc
                     ) ##sc
                     if production_pool[-1]: ##sc
@@ -1706,7 +1729,8 @@ class create_pdb_ensemble:
 
                 production_pool.append(
                     self.ensemble_creation_iteration(
-                        sequence, aatype_list[b], r3_bb_list[b], angles, fitted_pops, jobname, ensemble, self.use_ref,self.clash_threshold, ##sc
+                        sequence, aatype_list[b], r3_bb_list[b], frame_angles[b], fitted_pops, jobname, ensemble, self.use_ref, ##sc
+                        self.clash_threshold, ##sc
                         bridges[b] ##sc
                     )
                 )
@@ -1782,6 +1806,23 @@ class create_pdb_ensemble:
                         + ", ".join(f"CYS{i + 1}-CYS{j + 1}{closed((i, j))}" for i, j in pairs)
                         + "; the chi1 of each pair are drawn together, on every backbone")
         return {b: pairs for b in usable}
+
+    def _template_angles(self, backbone, angles, usable) -> dict: ##sc
+        """{backbone index: angles}: with template backbones (atoms), each template's own psi, which places the O
+        (:func:`template_psi`); with AF2's backbone, the predicted angles, which belong to it. Logged once."""
+        arr = np.asarray(backbone)
+        if arr.ndim != 4 or arr.shape[-2:] != (residue_constants.atom_type_num, 3):
+            return {b: angles for b in usable}
+        out, kept, turned = {}, 0, 0
+        for b in usable:
+            out[b], k = template_psi(angles, arr[b])
+            kept = max(kept, k)
+            d = np.arctan2(out[b][:, 2, 0], out[b][:, 2, 1]) - np.arctan2(angles[:, 2, 0], angles[:, 2, 1])
+            turned += int((np.abs(np.angle(np.exp(1j * d))) > np.pi / 2).sum())
+        logger.info(f"Backbone O: placed with each template's own psi (from N, CA, C and the next N), not the predicted one; "
+                    f"on average it differs from the predicted psi by more than 90 deg in {turned / len(usable):.1f} residue(s) "
+                    f"per template; up to {kept} residue(s) per template, at chain ends or gaps, keep the predicted psi")
+        return out
 
     @staticmethod
     def _empty_backbones(backbone, n_bb: int) -> set: ##sc
